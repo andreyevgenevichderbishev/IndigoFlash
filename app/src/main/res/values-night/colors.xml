@@ -1,0 +1,12 @@
+<resources>
+    <color name="canvas">#111320</color>
+    <color name="panel">#1B1F32</color>
+    <color name="ink">#ECEFFF</color>
+    <color name="muted">#B6BEDA</color>
+    <color name="accent">#B9BCFF</color>
+    <color name="on_accent">#222353</color>
+    <color name="border">#343B54</color>
+    <color name="log_background">#141829</color>
+    <color name="flash_page_empty">#353947</color>
+    <bool name="light_system_icons">false</bool>
+</resources>

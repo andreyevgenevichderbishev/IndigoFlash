@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Indigo Flash Help</title>
+  <link rel="stylesheet" href="manual.css">
+</head>
+<body>
+  <main>
+    <h1>Indigo Flash Help</h1>
+    <nav id="contents" aria-labelledby="contents-title">
+      <h2 id="contents-title">Contents</h2>
+      <ol>
+        <li><a href="#connection">Connect the flashlight</a></li>
+        <li><a href="#diagnostics">Link test and auto-tune</a></li>
+        <li><a href="#hex">Supported Intel HEX format</a></li>
+        <li><a href="#write">Write to the flashlight</a></li>
+        <li><a href="#recovery">Create a recovery patch</a></li>
+        <li><a href="#protocol">Optical protocol and boot vectors</a></li>
+      </ol>
+    </nav>
+
+    <section id="connection">
+      <h2>Connect the flashlight</h2>
+      <p>Before working with Flash memory, turn on Airplane mode, close all background apps, and select Unrestricted in the app’s battery settings.</p>
+      <ol>
+        <li>Loosen the flashlight’s tailcap to disconnect power.</li>
+        <li>Hold the button while tightening the tailcap. Keep holding until the button glows dim green.</li>
+        <li>Aim the flashlight at the phone’s flash and camera.</li>
+        <li>Give Indigo Flash camera access.</li>
+      </ol>
+      <a class="back" href="#contents">Back to contents</a>
+    </section>
+
+    <section id="diagnostics">
+      <h2>Link test and auto-tune</h2>
+      <p>Test link sends an unlock command using the bit duration in Settings. The report shows the delay to first exposure, bit duration, tone curve, whether a reply arrived, and the unlock result.</p>
+      <p>Auto-tune takes five readings. For each reading, the phone flashes once and opens the camera. The report shows the average delay to first exposure. The app fills in the calculated bit duration and uses one unlock command to test it. Tap Save to use this timing when writing.</p>
+      <p>If comparable camera timestamps are unavailable, set the bit duration manually and run the connection test. If the camera does not provide exposure or row readout data, the app reports that it cannot read the optical reply on that camera.</p>
+      <p>Both an unlock confirmation and a refusal with a valid checksum confirm the link. Writing and creating a recovery patch require a successful unlock. Leave the password field at the bottom of Settings blank to use the stock Flash password.</p>
+      <p>Read MCU and bootloader parameters shows decoded values without unlocking Flash.</p>
+      <a class="back" href="#contents">Back to contents</a>
+    </section>
+
+    <section id="hex">
+      <h2>Supported Intel HEX format</h2>
+      <p>The app accepts text <code>.hex</code> files with byte addresses. Each record starts with <code>:</code> and contains a byte count, address, record type, data, and checksum. The sum of all bytes in the record, including the checksum, is zero modulo 256.</p>
+      <ul>
+        <li><code>00</code> is a data record. Data records can appear in any order. The app sorts the data by address and merges adjacent ranges. If an address appears twice, its values must agree.</li>
+        <li><code>02</code> and <code>04</code> set the base address for subsequent data records. The app accepts <code>03</code> and <code>05</code> records and uses the AVR reset instruction to determine the entry point.</li>
+        <li><code>01</code> marks the end of the file. The last nonempty record must be <code>:00000001FF</code>.</li>
+      </ul>
+      <h3>Allowed addresses and ranges</h3>
+      <ul>
+        <li>Indigo 1.7 accepts application Flash addresses <code>0x0000–0x0C7F</code>. The bootloader header, bootloader code and EEPROM are outside the writable range.</li>
+        <li>Each affected 64-byte page must have exactly one continuous range. Several adjacent HEX records can form a range, and a range can cover part of the page or the whole page. Untouched pages can be omitted.</li>
+        <li>For a delta patch, include every byte from the first to the last changed byte on each page, including the unchanged bytes in between.</li>
+        <li>If the HEX contains address <code>0x0000</code> or <code>0x0001</code>, include both bytes of an <code>RJMP</code> instruction that jumps into application Flash. To recover an interrupted write, the recovery file must contain the same affected pages in full.</li>
+      </ul>
+      <h3>Example file structure</h3>
+      <pre><code>:020302000304F2
+:020300000102F8
+:00000001FF</code></pre>
+      <p class="note">The two data records appear in reverse order and form one continuous range, <code>0x0300–0x0303</code>. The data bytes are illustrative.</p>
+      <a class="back" href="#contents">Back to contents</a>
+    </section>
+
+    <section id="write">
+      <h2>Write to the flashlight</h2>
+      <ol>
+        <li>Choose an Intel HEX file. The app checks the file and shows the number of pages and bytes, plus a time estimate assuming no retries.</li>
+        <li>Create a recovery patch before applying a delta patch.</li>
+        <li>Tap Write to flashlight. The app uses the saved bit duration and reads the MCU signature, page size, and buffer size.</li>
+      </ol>
+      <p>When writing part of a page, the bootloader reads the other bytes, erases the page, and writes it back in full. A confirmed packet counts immediately. If a confirmation is lost, the app reads back the sent range. Writing continues when the bytes match. If they differ, the app offers to retry the current packet.</p>
+      <p>Each cell on the Flash map is a page, labeled with its hexadecimal address. Green marks completed pages, red marks the current packet, blue marks pages waiting, and gray marks pages outside the operation. The counter and timer show pages written, elapsed time, and estimated time remaining. The summary gives the actual time, application bytes written, and read failures. Tap Save in the reply log to export a text file.</p>
+      <a class="back" href="#contents">Back to contents</a>
+    </section>
+
+    <section id="recovery">
+      <h2>Create a recovery patch</h2>
+      <p>Choose the original HEX file and tap Create recovery patch. The app reads every affected page in full from the flashlight and shows the pages on the Flash map. The counter shows pages read, and the timer shows elapsed and estimated remaining time. Choose where to save the HEX when reading finishes.</p>
+      <p>Power loss after a page erase can destroy bytes outside the changed range. Put the same flashlight back into bootloader mode. The app lets you resume the write or choose the saved recovery HEX to restore the original pages.</p>
+      <a class="back" href="#contents">Back to contents</a>
+    </section>
+
+    <section id="protocol">
+      <h2>Optical protocol and boot vectors</h2>
+      <p>A frame has one start bit, eight data bits in least-significant-bit order, and two stop bits. Light represents zero. A command contains a sync byte and an 8-bit checksum. Flash byte addresses are sent low byte first. The decoder validates the reply checksum and can recover the first byte from the expected command.</p>
+      <ul>
+        <li><code>01 / 81</code> — unlock Flash</li>
+        <li><code>03 / 83</code> — read Flash, with address and data in the reply</li>
+        <li><code>05 / 85</code> — write Flash, returning the number of verified bytes</li>
+        <li><code>06 / 86</code> — bootloader descriptor</li>
+        <li><code>07 / 87</code> — MCU signature and fuses</li>
+      </ul>
+      <p>The bootloader header is at <code>0x0C80</code>, and the bootloader code starts at <code>0x0CC0</code>. The app disables firmware startup in the header before writing. When writing page zero, it puts a fallback jump on the second page and then restores that page. The firmware entry point, expressed as a word address, returns to the header after verification.</p>
+      <a class="back" href="#contents">Back to contents</a>
+    </section>
+  </main>
+</body>
+</html>

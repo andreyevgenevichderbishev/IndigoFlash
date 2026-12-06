@@ -1,0 +1,6 @@
+<resources>
+    <color name="flash_page_empty">#E3E5E9</color>
+    <color name="flash_page_waiting">#3156B1</color>
+    <color name="flash_page_active">#B5293C</color>
+    <color name="flash_page_done">#167149</color>
+</resources>

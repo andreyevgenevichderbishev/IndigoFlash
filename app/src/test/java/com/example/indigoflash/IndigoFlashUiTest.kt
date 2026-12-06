@@ -1,0 +1,302 @@
+package com.example.indigoflash
+
+import android.app.Activity
+import android.content.DialogInterface
+import android.content.Intent
+import android.content.res.Configuration
+import android.content.res.Resources
+import android.net.Uri
+import android.os.Looper
+import android.os.LocaleList
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.WebView
+import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
+import androidx.core.widget.NestedScrollView
+import com.google.android.material.appbar.MaterialToolbar
+import com.google.android.material.textfield.TextInputLayout
+import java.io.File
+import java.util.Locale
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowDialog
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], qualifiers = "ru")
+class IndigoFlashUiTest {
+    @Test fun packetWarningOffersRetryAndStop() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        val decisions = mutableListOf<Boolean>()
+        activity.showPacketWarning(FlashPacketFailure(0x980, unreadable = false)) { decisions += it }
+        val warning = ShadowDialog.getLatestDialog() as AlertDialog
+        assertEquals("Повторить", warning.getButton(DialogInterface.BUTTON_POSITIVE).text.toString())
+        assertEquals("Остановить", warning.getButton(DialogInterface.BUTTON_NEGATIVE).text.toString())
+        warning.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        activity.showPacketWarning(FlashPacketFailure(0x980, unreadable = true)) { decisions += it }
+        (ShadowDialog.getLatestDialog() as AlertDialog).getButton(DialogInterface.BUTTON_NEGATIVE).performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf(true, false), decisions)
+        controller.pause().stop().destroy()
+    }
+
+    @Test fun opensFileScreenSettingsAndProtocolHelp() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        val root = activity.findViewById<ViewGroup>(android.R.id.content)
+        fun shown(text: String) = views(root).filterIsInstance<TextView>().single { it.text.toString() == text && it.isShown }
+        val toolbar = views(root).filterIsInstance<MaterialToolbar>().single()
+        assertFalse(views(root).filterIsInstance<TextView>().any {
+            it.text.contains("Направь фонарь на вспышку и камеру")
+        })
+        assertTrue(shown("Выбрать .hex").isEnabled)
+        val write = shown("Записать в фонарь")
+        val backup = shown("Создать патч восстановления")
+        val fileActions = backup.parent as ViewGroup
+        assertFalse(write.isEnabled)
+        assertEquals(fileActions.indexOfChild(backup) + 1, fileActions.indexOfChild(write))
+        val map = root.findViewWithTag<FlashPageMap>("flash_page_map")
+        assertTrue(map.isShown)
+        assertEquals("Карта Flash. Пустая сетка из 64 страниц.", map.contentDescription.toString())
+        val dock = root.findViewWithTag<ViewGroup>("flash_operation_dock")
+        assertEquals(listOf("flash_status", "flash_progress_count", "flash_eta"),
+            (0 until dock.childCount).map { dock.getChildAt(it).tag })
+        val flashScreen = dock.parent as ViewGroup
+        assertEquals(1, flashScreen.indexOfChild(dock))
+        assertFalse(dock.isShown)
+        val status = root.findViewWithTag<TextView>("flash_status")
+        status.setText(R.string.flash_identify)
+        assertTrue(dock.isShown)
+        status.text = ""
+        assertFalse(dock.isShown)
+        val journalTitle = shown("Журнал ответов")
+        val copy = shown("Копировать")
+        val export = shown("Сохранить")
+        assertEquals(ViewGroup.LayoutParams.MATCH_PARENT, journalTitle.layoutParams.width)
+        assertEquals(copy.parent, export.parent)
+        val journal = journalTitle.parent as ViewGroup
+        assertTrue(journal.indexOfChild(journalTitle) < journal.indexOfChild(copy.parent as View))
+        val journalCard = journal.parent as View
+        val mapCard = (map.parent as View).parent as View
+        val cards = journalCard.parent as ViewGroup
+        assertEquals(cards.indexOfChild(journalCard) + 1, cards.indexOfChild(mapCard))
+        assertEquals(flashScreen.getChildAt(0), cards.parent)
+        assertEquals("", root.findViewWithTag<TextView>("reply_log").text.toString())
+        toolbar.menu.performIdentifierAction(toolbar.menu.getItem(0).itemId, 0)
+        assertTrue(shown("Параметры связи").isShown)
+        assertTrue(shown("Автоподбор скорости").isEnabled)
+        assertTrue(shown("Тест связи").isEnabled)
+        val readInfo = shown("Считать параметры МК и загрузчика")
+        assertTrue(readInfo.isEnabled)
+        val diagnosticsControls = readInfo.parent as ViewGroup
+        assertEquals(diagnosticsControls.childCount - 2, diagnosticsControls.indexOfChild(readInfo))
+        assertTrue(shown("50").isShown)
+        assertTrue(shown("1").isShown)
+        val report = shown("Отчёт о связи")
+        assertEquals("", root.findViewWithTag<TextView>("link_report").text.toString())
+        val settingsViews = views(root)
+        val password = settingsViews.filterIsInstance<TextInputLayout>().last()
+        assertEquals("Пароль Flash (пусто — штатный)", password.hint.toString())
+        assertTrue(settingsViews.indexOf(password) > settingsViews.indexOf(report))
+        toolbar.menu.performIdentifierAction(toolbar.menu.getItem(0).itemId, 0)
+        val help = views(root).filterIsInstance<WebView>().single()
+        assertEquals("file:///android_asset/manual/ru.html", shadowOf(help).lastLoadedUrl)
+        val manual = activity.assets.open("manual/ru.html").bufferedReader().use { it.readText() }
+        assertTrue(manual.contains("Оглавление"))
+        assertTrue(manual.contains("Допустимый формат Intel HEX"))
+        assertTrue(manual.contains("href=\"#hex\""))
+        val connection = manual.substringAfter("<section id=\"connection\">").substringBefore("</section>")
+        assertTrue(connection.substringBefore("<ol>").contains("включи авиарежим, заверши все процессы"))
+        activity.onBackPressedDispatcher.onBackPressed()
+        assertTrue(shown("Тест связи").isShown)
+        controller.pause().stop().destroy()
+    }
+
+    @Test fun replyLogHasItsOwnScrollableViewport() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val root = controller.get().findViewById<ViewGroup>(android.R.id.content)
+        val log = root.findViewWithTag<NestedScrollView>("reply_log_scroll")
+        root.findViewWithTag<TextView>("reply_log").text = (1..80).joinToString("\n") { "Ответ $it" }
+        log.measure(View.MeasureSpec.makeMeasureSpec(320, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(230, View.MeasureSpec.EXACTLY))
+        log.layout(0, 0, 320, 230)
+        assertTrue(log.isNestedScrollingEnabled)
+        assertTrue(log.canScrollVertically(1))
+        log.scrollTo(0, 80)
+        assertEquals(80, log.scrollY)
+        controller.pause().stop().destroy()
+    }
+
+    @Test fun showsTheCurrentFlashCommand() {
+        val formatter = FlashReplyFormatter(RuntimeEnvironment.getApplication())
+        assertEquals("Разблокировка Flash…", formatter.commandStatus(GekkoBootReply(GekkoBootCommand.FLASH_UNLOCK)))
+        assertEquals("Чтение информации о загрузчике…", formatter.commandStatus(GekkoBootReply(GekkoBootCommand.BOOT_INFO)))
+        assertEquals("Чтение информации о МК…", formatter.commandStatus(GekkoBootReply(GekkoBootCommand.MCU_INFO)))
+        assertEquals("Чтение Flash · 64 байт с адреса 0x0300…",
+            formatter.commandStatus(GekkoBootReply(GekkoBootCommand.FLASH_READ, 0x300, 64)))
+    }
+
+    @Test @Config(qualifiers = "fr") fun nonRussianSystemUsesEnglishForScreenAndHelp() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        val root = activity.findViewById<ViewGroup>(android.R.id.content)
+        val toolbar = views(root).filterIsInstance<MaterialToolbar>().single()
+        assertEquals("en", activity.resources.displayLanguage)
+        assertEquals("Write to flashlight", activity.getString(R.string.start_flash))
+        toolbar.menu.performIdentifierAction(toolbar.menu.getItem(0).itemId, 0)
+        toolbar.menu.performIdentifierAction(toolbar.menu.getItem(0).itemId, 0)
+        val help = views(root).filterIsInstance<WebView>().single()
+        assertEquals("file:///android_asset/manual/en.html", shadowOf(help).lastLoadedUrl)
+        val manual = activity.assets.open("manual/en.html").bufferedReader().use { it.readText() }
+        assertTrue(manual.contains("Supported Intel HEX format"))
+        assertTrue(manual.contains("href=\"#hex\""))
+        controller.pause().stop().destroy()
+    }
+
+    @Test @Suppress("DEPRECATION") fun ignoresRussianWhenItIsASecondarySystemLanguage() {
+        val app = RuntimeEnvironment.getApplication()
+        val system = Resources.getSystem()
+        val previous = Configuration(system.configuration)
+        val configuration = Configuration(previous).apply {
+            setLocales(LocaleList(Locale.FRENCH, Locale.forLanguageTag("ru-RU")))
+        }
+        try {
+            system.updateConfiguration(configuration, system.displayMetrics)
+            val context = app.createConfigurationContext(configuration).indigoLocalized()
+            assertEquals("en", context.resources.displayLanguage)
+            assertEquals("Help", context.getString(R.string.help))
+            assertEquals("Invalid record on line 3.", context.getString(R.string.hex_invalid_record, 3))
+        } finally {
+            system.updateConfiguration(previous, system.displayMetrics)
+        }
+    }
+
+    @Test fun labelsAndInterpretsTheDeviceParameters() {
+        fun frame(opcode: Int, vararg data: Int): List<Int> {
+            val bytes = listOf(opcode) + data.toList()
+            return bytes + (-bytes.sum() and 255)
+        }
+        val boot = frame(0x86, 0x54, 0x46, 0x42, 0, 0x11, 0x5b, 0x2b, 0x1e, 0x92, 7, 64, 132, 0x80, 0x0c, 0, 1)
+        val mcu = frame(0x87, 0x62, 0xfc, 0xd6, 0xfe, 0x1e, 0xb1, 0x92, 0, 7)
+        val text = FlashReplyFormatter(RuntimeEnvironment.getApplication()).deviceInfo(BootDeviceInfo(boot, mcu))
+        assertTrue(text.contains("Flash 4096 байт · EEPROM 256 байт"))
+        assertTrue(text.contains("TFB 1.1 · Страница 64 байт"))
+        assertTrue(text.contains("Приёмный буфер 132 байт · Данные в пакете до 128 байт"))
+        assertTrue(text.contains("LFUSE 62 · HFUSE D6 · EFUSE FE"))
+        assertTrue(text.contains("внутренний RC 8 МГц · Делитель при сбросе 8"))
+        assertTrue(text.contains("Сохранение EEPROM при полном стирании — да"))
+        assertTrue(text.contains("запись и проверка заблокированы"))
+        assertFalse(text.contains("Тоновая кривая"))
+        assertFalse(text.contains("86 54 46 42"))
+    }
+
+    @Test fun linkReportsContainOnlyRequestedLinesAndBothUnlockOutcomes() {
+        val formatter = FlashReplyFormatter(RuntimeEnvironment.getApplication())
+        val expected = GekkoBootReply(GekkoBootCommand.FLASH_UNLOCK)
+        val speed = 50_000_000L
+        val unlocked = OpticalReply(expected, speed,
+            FlashCalibration.Attempt(listOf(0x81, 0x55, 0x2a), 210_000_000, toneMap = FlashCalibration.ToneMap.LINEAR), null)
+        val refused = unlocked.copy(capture = unlocked.capture.copy(
+            bytes = listOf(0x81, 0, 0x7f), toneMap = FlashCalibration.ToneMap.FALLBACK))
+        assertEquals(listOf("Начало экспозиции — 210,0 мс", "Длительность бита — 50 мс",
+            "Тоновая кривая — линейная", "Ответ получен", "Разблокировка успешна"),
+            formatter.linkReport(speed, unlocked).lines())
+        assertEquals(listOf("Начало экспозиции (ср.) — 250,0 мс", "Длительность бита — 50 мс",
+            "Тоновая кривая — нелинейная", "Ответ получен", "Разблокировка отклонена"),
+            formatter.linkReport(speed, refused, autotune = true, meanExposure = 250_000_000).lines())
+        assertEquals(listOf("Начало экспозиции — 210,0 мс", "Длительность бита — 50 мс",
+            "Тоновая кривая — линейная", "Ответ не получен"),
+            formatter.linkReport(speed, unlocked.copy(capture = unlocked.capture.copy(bytes = listOf(0x81, 0, 0x7e)))).lines())
+    }
+
+    @Test fun turnsFileSelectionIntoResumeWhenRecoveryJournalExists() {
+        val context = RuntimeEnvironment.getApplication()
+        val journal = AndroidFlashJournal(context)
+        journal.save(FlashRecovery(FlashGeometry(4096, 64, 128, 0xc80), ByteArray(8), ByteArray(64),
+            listOf(FlashBlock(0x303, byteArrayOf(1, 2))), null))
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+            val root = controller.get().findViewById<ViewGroup>(android.R.id.content)
+            val buttons = views(root).filterIsInstance<TextView>()
+            assertTrue(buttons.single { it.text.toString() == "Продолжить прерванную запись" }.isEnabled)
+            assertTrue(buttons.single { it.text.toString() == "Выбрать HEX восстановления" }.isEnabled)
+            controller.pause().stop().destroy()
+        } finally {
+            journal.clear()
+        }
+    }
+
+    @Test fun enablesWriteOnlyAfterTheDocumentPickerReturnsAValidHexFile() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        val root = activity.findViewById<ViewGroup>(android.R.id.content)
+        fun view(label: String) = views(root).filterIsInstance<TextView>().single { it.text.toString() == label }
+        val write = view("Записать в фонарь")
+        assertFalse(write.isEnabled)
+        fun pick(contents: String) {
+            val choose = view("Выбрать .hex")
+            choose.performClick()
+            val picker = shadowOf(activity).nextStartedActivityForResult
+            assertEquals(Intent.ACTION_OPEN_DOCUMENT, picker.intent.action)
+            val file = File(activity.cacheDir, "fixture.hex")
+            file.writeText(contents)
+            activity.activityResultRegistry.dispatchResult(
+                picker.requestCode, Activity.RESULT_OK, Intent().setData(Uri.fromFile(file))
+            )
+            for (attempt in 0 until 150) {
+                shadowOf(Looper.getMainLooper()).idle()
+                if (choose.isEnabled) break
+                Thread.sleep(10)
+            }
+        }
+        pick(":0103000004F8\n:0103020004F6\n:00000001FF\n")
+        assertFalse(write.isEnabled)
+        assertTrue(view("Страница 0x0300 содержит несколько раздельных участков. Объедини их в один непрерывный диапазон.").isShown)
+        val map = root.findViewWithTag<FlashPageMap>("flash_page_map")
+        assertTrue(map.isShown)
+        assertEquals("Карта Flash. Пустая сетка из 64 страниц.", map.contentDescription.toString())
+        pick(":0103000004F8\n:0103010004F7\n:00000001FF\n")
+        assertTrue(write.isEnabled)
+        assertTrue(view("Создать патч восстановления").isEnabled)
+        assertTrue(views(root).filterIsInstance<TextView>().any { it.text.startsWith("Страниц 1 · 2 байт · около ") })
+        assertTrue(map.isShown)
+        assertEquals("Карта Flash. Готово 0, в работе 0, осталось 1.", map.contentDescription.toString())
+        val fileLabel = root.findViewWithTag<TextView>("selected_hex")
+        assertEquals("fixture.hex", fileLabel.text.toString())
+        controller.pause().stop().destroy()
+    }
+
+    @Test fun keepsTheWriteLogConcise() {
+        val formatter = FlashReplyFormatter(RuntimeEnvironment.getApplication())
+        fun frame(reply: GekkoBootReply, content: List<Int>) =
+            (listOf(reply.command.replyId) + content).let { bytes ->
+                OpticalReply(reply, 20_000_000, FlashCalibration.Attempt(bytes + (-bytes.sum() and 255), 210_000_000), null)
+            }
+        val reply = frame(GekkoBootReply(GekkoBootCommand.FLASH_UNLOCK), listOf(0x55))
+        assertEquals("Flash разблокирована", formatter.format(reply))
+        val write = frame(GekkoBootReply(GekkoBootCommand.FLASH_WRITE, 0x300, 128), listOf(128))
+        assertEquals("Загрузчик подтвердил запись 128 байт по адресу 0x0300", formatter.format(write))
+        assertEquals("Корректный ответ не получен", formatter.format(write.copy(
+            capture = write.capture.copy(bytes = listOf(0x85, 0x80, 0))
+        )))
+        val boot = frame(GekkoBootReply(GekkoBootCommand.BOOT_INFO),
+            listOf(0x54, 0x46, 0x42, 0, 0x11, 0x5b, 0x2b, 0x1e, 0x92, 0x07, 64, 132, 0x80, 0x0c, 0, 1))
+        assertEquals("Параметры загрузчика прочитаны", formatter.format(boot))
+        val header = frame(GekkoBootReply(GekkoBootCommand.FLASH_READ, 0xc80, 7),
+            listOf(0x80, 0x0c, 0x1f, 0xc0, 0x8c, 0, 0x17, 0x51, 0x52))
+        assertEquals("Прочитано 7 байт по адресу 0x0C80", formatter.format(header))
+    }
+
+    private fun views(view: View): List<View> = listOf(view) +
+        if (view is ViewGroup) (0 until view.childCount).flatMap { views(view.getChildAt(it)) } else emptyList()
+}

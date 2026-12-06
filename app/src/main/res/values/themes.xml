@@ -1,0 +1,22 @@
+<resources>
+    <style name="Theme.IndigoFlash" parent="Theme.IndigoFlash.Base" />
+    <style name="Theme.IndigoFlash.Base" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/accent</item>
+        <item name="colorOnPrimary">@color/on_accent</item>
+        <item name="colorSurface">@color/panel</item>
+        <item name="colorOnSurface">@color/ink</item>
+        <item name="colorOnSurfaceVariant">@color/muted</item>
+        <item name="colorOutline">@color/border</item>
+        <item name="android:windowBackground">@color/canvas</item>
+        <item name="android:windowLightStatusBar">@bool/light_system_icons</item>
+    </style>
+    <color name="canvas">#F4F5FC</color>
+    <color name="panel">#FFFFFF</color>
+    <color name="ink">#191D34</color>
+    <color name="muted">#525972</color>
+    <color name="accent">#4748A2</color>
+    <color name="on_accent">#FFFFFF</color>
+    <color name="border">#DCE0EF</color>
+    <color name="log_background">#ECEFFD</color>
+    <bool name="light_system_icons">true</bool>
+</resources>

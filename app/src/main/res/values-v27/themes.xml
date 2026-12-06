@@ -1,0 +1,5 @@
+<resources>
+    <style name="Theme.IndigoFlash" parent="Theme.IndigoFlash.Base">
+        <item name="android:windowLightNavigationBar">@bool/light_system_icons</item>
+    </style>
+</resources>

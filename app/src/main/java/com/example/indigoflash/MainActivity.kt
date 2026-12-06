@@ -1,0 +1,910 @@
+package com.example.indigoflash
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Typeface
+import android.hardware.camera2.CameraAccessException
+import android.net.Uri
+import android.os.Bundle
+import android.os.SystemClock
+import android.provider.OpenableColumns
+import android.text.InputType
+import android.view.MenuItem
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.doOnNextLayout
+import androidx.core.widget.NestedScrollView
+import androidx.core.widget.doAfterTextChanged
+import com.google.android.material.appbar.MaterialToolbar
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.card.MaterialCardView
+import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.textfield.TextInputLayout
+import java.math.BigDecimal
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
+
+class MainActivity : AppCompatActivity() {
+    private enum class Screen { FLASH, SETTINGS, HELP }
+    private enum class Diagnostic { TUNE, TEST, INFO }
+    private data class Selection(val uri: Uri, val name: String, val blocks: List<FlashBlock>)
+
+    private val prefs by lazy { getSharedPreferences("optical-timing", Context.MODE_PRIVATE) }
+    private val journal by lazy { AndroidFlashJournal(applicationContext) }
+    private val formatter by lazy { FlashReplyFormatter(this) }
+    private val logLines = ArrayDeque<String>()
+    private val logFile by lazy { File(filesDir, "indigo-flash.log") }
+    private val clock = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    private val screenViews = mutableMapOf<Screen, View>()
+    private var screen = Screen.FLASH
+    private var previousScreen = Screen.FLASH
+    private var selection: Selection? = null
+    private var readingFile = false
+    private var pending = false
+    private var useRecoveryFile = false
+    private var worker: Thread? = null
+    private var permissionAction: (() -> Unit)? = null
+    private var retryDialog: AlertDialog? = null
+    private var backupText: String? = null
+
+    private lateinit var toolbar: MaterialToolbar
+    private lateinit var host: FrameLayout
+    private lateinit var back: OnBackPressedCallback
+    private lateinit var picker: MaterialButton
+    private lateinit var backup: MaterialButton
+    private lateinit var write: MaterialButton
+    private lateinit var selectedFile: TextView
+    private lateinit var fileDetails: TextView
+    private lateinit var flashStatus: TextView
+    private lateinit var pageMap: FlashPageMap
+    private lateinit var progressCount: TextView
+    private lateinit var timeEstimate: TextView
+    private var operationStartedAt: Long? = null
+    private var deadlineMillis = 0L
+    private val updateCountdown = object : Runnable {
+        override fun run() {
+            val start = operationStartedAt ?: return
+            val remaining = (deadlineMillis - SystemClock.elapsedRealtime()).coerceAtLeast(0)
+            timeEstimate.text = getString(R.string.flash_eta, formatTime(SystemClock.elapsedRealtime() - start),
+                if (deadlineMillis == 0L) "—" else formatTime(remaining))
+            timeEstimate.postDelayed(this, 1000)
+        }
+    }
+    private lateinit var logView: TextView
+    private lateinit var logScroll: NestedScrollView
+    private lateinit var copyLog: MaterialButton
+    private lateinit var exportLog: MaterialButton
+    private lateinit var duration: TextInputEditText
+    private lateinit var correction: TextInputEditText
+    private lateinit var preparation: TextInputEditText
+    private lateinit var password: TextInputEditText
+    private lateinit var save: MaterialButton
+    private lateinit var tune: MaterialButton
+    private lateinit var test: MaterialButton
+    private lateinit var info: MaterialButton
+    private lateinit var stopTest: MaterialButton
+    private lateinit var reportView: TextView
+
+    private val openDocument = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let {
+            runCatching { contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            loadHex(it)
+        }
+    }
+    private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val action = permissionAction
+        permissionAction = null
+        if (granted) action?.invoke() else showStatus(R.string.camera_denied)
+    }
+    private val createBackupDocument = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        val contents = backupText
+        backupText = null
+        if (uri != null && contents != null) saveDocument(uri, contents, R.string.backup_saved)
+    }
+    private val createLogDocument = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri != null) saveDocument(uri, logLines.joinToString("\n", postfix = "\n"), R.string.log_saved)
+    }
+
+    override fun attachBaseContext(newBase: Context) = super.attachBaseContext(newBase.indigoLocalized())
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val root = column().apply { setBackgroundColor(color(R.color.canvas)) }
+        toolbar = MaterialToolbar(this).apply {
+            setTitleTextColor(color(R.color.ink))
+            setBackgroundColor(color(R.color.panel))
+            setNavigationContentDescription(R.string.back)
+            setNavigationOnClickListener { navigateBack() }
+        }
+        root.addView(toolbar, LinearLayout.LayoutParams(-1, dp(56)))
+        host = FrameLayout(this)
+        root.addView(host, LinearLayout.LayoutParams(-1, 0, 1f))
+        setContentView(root)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+            val system = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            view.setPadding(system.left, system.top, system.right, maxOf(ime.bottom, system.bottom))
+            insets
+        }
+        screenViews[Screen.FLASH] = flashScreen()
+        screenViews[Screen.SETTINGS] = settingsScreen()
+        back = object : OnBackPressedCallback(false) {
+            override fun handleOnBackPressed() = navigateBack()
+        }
+        onBackPressedDispatcher.addCallback(this, back)
+        show(Screen.FLASH)
+        backupText = savedInstanceState?.getString("backupHex")
+        runCatching { logFile.readLines().takeLast(240) }.getOrNull()?.let { previous ->
+            logLines.addAll(previous)
+            renderLog()
+        }
+        refreshPending()
+        savedInstanceState?.getString("hexUri")?.let {
+            if (!pending || savedInstanceState.getBoolean("recoveryFile")) loadHex(Uri.parse(it))
+        }
+    }
+
+    private fun flashScreen() = column().apply {
+        addView(flashContent(), LinearLayout.LayoutParams(-1, 0, 1f))
+        addView(flashOperationDock())
+    }
+
+    private fun flashContent() = scroll { body ->
+        body.addView(panel { card ->
+            card.addView(label(getString(R.string.firmware_file), 18f, bold = true))
+            selectedFile = label(getString(R.string.no_file), 17f, bold = true).apply {
+                setTextIsSelectable(true)
+                tag = "selected_hex"
+            }
+            card.addView(selectedFile, spaced(10))
+            fileDetails = label("", 13f, muted = true)
+            card.addView(fileDetails, spaced(2))
+            picker = button(R.string.pick_hex, outlined = true) { openDocument.launch(arrayOf("*/*")) }
+            card.addView(picker, spaced(12))
+            backup = button(R.string.backup_create, outlined = true) { requestCamera(::startBackup) }
+            card.addView(backup, spaced(4))
+            write = button(R.string.start_flash) {
+                if (worker != null) stopOperation() else requestCamera(::startFlash)
+            }
+            card.addView(write, spaced(6))
+        })
+        body.addView(panel { card ->
+            card.addView(label(getString(R.string.log_title), 18f, bold = true), LinearLayout.LayoutParams(-1, -2))
+            val actions = LinearLayout(this@MainActivity)
+            copyLog = button(R.string.log_copy, outlined = true, ::copyLog).apply { isEnabled = false }
+            actions.addView(copyLog, LinearLayout.LayoutParams(0, -2, 1f))
+            exportLog = button(R.string.log_save, outlined = true) { createLogDocument.launch("indigo-flash.txt") }
+                .apply { isEnabled = false }
+            actions.addView(exportLog, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(8) })
+            card.addView(actions, spaced(4))
+            logView = logText("").apply { tag = "reply_log" }
+            logScroll = NestedScrollView(this@MainActivity).apply {
+                tag = "reply_log_scroll"
+                isFillViewport = true
+                isVerticalScrollBarEnabled = true
+                setBackgroundColor(color(R.color.log_background))
+                addView(logView)
+            }
+            card.addView(logScroll, LinearLayout.LayoutParams(-1, dp(230)).apply { topMargin = dp(10) })
+        }, spaced(14))
+        body.addView(panel { card ->
+            card.addView(label(getString(R.string.flash_map_title), 18f, bold = true))
+            pageMap = FlashPageMap(this@MainActivity).apply {
+                tag = "flash_page_map"
+                showPlan(FlashGeometry.indigo17, emptyList())
+            }
+            card.addView(pageMap, LinearLayout.LayoutParams(-1, dp(184)).apply { topMargin = dp(10) })
+        }, spaced(14))
+    }
+
+    private fun flashOperationDock() = column().apply {
+        tag = "flash_operation_dock"
+        setPadding(dp(16), dp(10), dp(16), dp(12))
+        setBackgroundColor(color(R.color.panel))
+        visibility = View.GONE
+        flashStatus = operationLabel(14f).apply {
+            tag = "flash_status"
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        addView(flashStatus)
+        progressCount = operationLabel(12f, muted = true).apply { tag = "flash_progress_count" }
+        addView(progressCount, spaced(4))
+        timeEstimate = operationLabel(12f, muted = true).apply { tag = "flash_eta" }
+        addView(timeEstimate, spaced(2))
+        val labels = listOf(flashStatus, progressCount, timeEstimate)
+        labels.forEach { label ->
+            label.doAfterTextChanged {
+                visibility = if (labels.any { it.text.isNotEmpty() }) View.VISIBLE else View.GONE
+            }
+        }
+    }
+
+    private fun settingsScreen() = scroll { body ->
+        body.addView(panel { card ->
+            card.addView(label(getString(R.string.timing_title), 18f, bold = true))
+            duration = input(card, R.string.bit_duration)
+            correction = input(card, R.string.timing_correction, signed = true)
+            preparation = input(card, R.string.preparation)
+            showTiming(loadTiming())
+            save = button(R.string.save, outlined = true) {
+                val timing = readTiming()
+                val key = readPassword()
+                if (timing != null && key != null) {
+                    saveTiming(timing, key)
+                    Toast.makeText(this@MainActivity, R.string.timing_saved, Toast.LENGTH_SHORT).show()
+                }
+            }
+            card.addView(save, spaced(12))
+            tune = button(R.string.tune) { requestCamera { startDiagnostic(Diagnostic.TUNE) } }
+            test = button(R.string.test_link, outlined = true) { requestCamera { startDiagnostic(Diagnostic.TEST) } }
+            info = button(R.string.read_device_info, outlined = true) { requestCamera { startDiagnostic(Diagnostic.INFO) } }
+            card.addView(tune, spaced(10))
+            card.addView(test, spaced(8))
+            card.addView(info, spaced(8))
+            stopTest = button(R.string.cancel, outlined = true, ::stopOperation).apply { visibility = View.GONE }
+            card.addView(stopTest, spaced(8))
+        })
+        body.addView(panel { card ->
+            card.addView(label(getString(R.string.diagnostics), 18f, bold = true))
+            reportView = logText("").apply {
+                tag = "link_report"
+                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            }
+            card.addView(reportView, spaced(8))
+        }, spaced(14))
+        body.addView(panel { card ->
+            password = input(card, R.string.flash_password, secret = true)
+            password.setText(prefs.getString("flashPassword", "").orEmpty())
+        }, spaced(14))
+    }
+
+    private fun helpScreen() = WebView(this).apply {
+        setBackgroundColor(color(R.color.canvas))
+        webViewClient = WebViewClient()
+        settings.allowFileAccess = false
+        settings.allowContentAccess = false
+        loadUrl("file:///android_asset/manual/${resources.displayLanguage}.html")
+    }
+
+    private fun show(target: Screen) {
+        if (target == Screen.HELP && screen != Screen.HELP) previousScreen = screen
+        screen = target
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+            .hideSoftInputFromWindow(host.windowToken, 0)
+        host.removeAllViews()
+        val view = if (target == Screen.HELP) screenViews.getOrPut(target, ::helpScreen) else screenViews.getValue(target)
+        host.addView(view, FrameLayout.LayoutParams(-1, -1))
+        toolbar.title = when (target) {
+            Screen.FLASH -> "Indigo Flash"
+            Screen.SETTINGS -> getString(R.string.settings)
+            Screen.HELP -> getString(R.string.help)
+        }
+        toolbar.navigationIcon = if (target == Screen.FLASH) null else ContextCompat.getDrawable(this, R.drawable.ic_back)
+        toolbar.menu.clear()
+        if (target == Screen.FLASH) menu(R.string.settings, R.drawable.ic_settings) { show(Screen.SETTINGS) }
+        if (target != Screen.HELP) menu(R.string.help, R.drawable.ic_help) { show(Screen.HELP) }
+        if (target == Screen.FLASH) selection?.let(::describeFile)
+        refreshControls()
+    }
+
+    private fun menu(title: Int, icon: Int, action: () -> Unit) {
+        toolbar.menu.add(title).apply {
+            setIcon(icon)
+            setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+            setOnMenuItemClickListener { if (worker == null) action(); true }
+        }
+    }
+
+    private fun navigateBack() {
+        if (worker != null) stopOperation()
+        else if (screen == Screen.HELP) show(previousScreen)
+        else if (screen != Screen.FLASH) show(Screen.FLASH)
+    }
+
+    private fun loadHex(uri: Uri) {
+        if (worker != null || readingFile) return
+        val recoveryFile = pending
+        readingFile = true
+        selection = null
+        useRecoveryFile = false
+        selectedFile.setText(R.string.file_loading)
+        fileDetails.text = ""
+        previewPageMap(emptyList())
+        progressCount.text = ""
+        timeEstimate.text = ""
+        refreshControls()
+        Thread({
+            val loaded = runCatching {
+                val records = checkNotNull(contentResolver.openInputStream(uri)).bufferedReader().use(IntelHex::parse)
+                val blocks = IntelHex.pageSpans(records, FlashGeometry.indigo17)
+                if (recoveryFile) requireRecoveryPages(blocks, journal.load() ?: throw RecoveryPagesMismatch())
+                val providerName = if (uri.scheme == "content") runCatching {
+                    contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                        if (it.moveToFirst()) it.getString(0) else null
+                    }
+                }.getOrNull() else null
+                val name = (providerName?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment.orEmpty())
+                    .substringAfterLast('/').substringAfterLast('\\')
+                Selection(uri, name, blocks)
+            }
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                readingFile = false
+                selection = loaded.getOrNull()
+                val file = selection
+                if (file != null) {
+                    useRecoveryFile = recoveryFile
+                    selectedFile.text = file.name
+                    describeFile(file)
+                    flashStatus.text = ""
+                    previewPageMap(file.blocks)
+                } else {
+                    selectedFile.setText(R.string.no_file)
+                    val error = loaded.exceptionOrNull()
+                    fileDetails.text = when (error) {
+                        is MultiplePageSpans -> getString(R.string.file_multiple_spans, flashAddress(error.page))
+                        is RecoveryPagesMismatch -> getString(R.string.file_recovery_pages)
+                        is LocalizedFailure -> getString(R.string.file_error, getString(error.messageId, *error.messageArgs))
+                        else -> getString(R.string.file_unreadable)
+                    }
+                }
+                refreshControls()
+            }
+        }, "Indigo HEX reader").start()
+    }
+
+    private fun startFlash() {
+        val source = if (pending && !useRecoveryFile) null else FlashSource(selection?.blocks ?: return)
+        clearLog()
+        previewPageMap(source?.blocks.orEmpty())
+        progressCount.text = ""
+        flashStatus.setText(R.string.flash_identify)
+        val timing = loadTiming()
+        val key = savedPassword()
+        val startedAt = SystemClock.elapsedRealtime()
+        operationStartedAt = startedAt
+        deadlineMillis = source?.let { startedAt + FlashTiming.previewMillis(it.blocks, timing, key) } ?: 0L
+        updateCountdown.run()
+        launch {
+            val packetTimes = ArrayDeque<Long>()
+            var remaining = 0L
+            var bytes = 0
+            var readFailures = 0
+            val exchange = CameraBootExchange(applicationContext, timing, onCommand = ::showFlashCommand, onReply = { reply ->
+                if (reply.failedRead) readFailures++
+                log(formatter.format(reply))
+            })
+            VerifiedFlash(GekkoFlashLink(exchange, key), journal, retry = { failure ->
+                awaitPacketRetry(failure, remaining)
+            }) { step ->
+                if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                when (step) {
+                    is VerifiedFlash.Step.Plan -> {
+                        packetTimes.addAll(step.packets.map { FlashTiming.estimateMillis(it, timing) })
+                        remaining = packetTimes.sum()
+                    }
+                    is VerifiedFlash.Step.Verified -> if (step.packetsDone > 0) {
+                        remaining -= packetTimes.removeFirst()
+                        bytes = step.bytes
+                    }
+                    else -> Unit
+                }
+                val left = remaining
+                post {
+                    renderStep(step)
+                    if (step is VerifiedFlash.Step.Plan || step is VerifiedFlash.Step.Verified && step.packetsDone > 0) {
+                        updateEstimate(left)
+                    }
+                }
+            }.run(source)
+            val summary = getString(R.string.flash_summary, formatTime(SystemClock.elapsedRealtime() - startedAt),
+                bytes, readFailures)
+            post {
+                appendLog(getString(R.string.flash_done))
+                appendLog(summary)
+                finishEstimate(false)
+                timeEstimate.text = summary
+            }
+            getString(R.string.flash_done)
+        }
+    }
+
+    private fun startBackup() {
+        val selected = selection ?: return
+        val source = FlashSource(selected.blocks)
+        clearLog()
+        flashStatus.setText(R.string.flash_identify)
+        val timing = loadTiming()
+        val key = savedPassword()
+        val startedAt = SystemClock.elapsedRealtime()
+        operationStartedAt = startedAt
+        deadlineMillis = startedAt + FlashTiming.previewBackupMillis(source, timing, key)
+        setProgress(0, selected.blocks.size, R.string.backup_progress)
+        previewPageMap(selected.blocks)
+        updateCountdown.run()
+        launch(onSuccess = {
+            createBackupDocument.launch(selected.name.substringBeforeLast('.') + "-restore.hex")
+        }) {
+            var readFailures = 0
+            val packetTimes = ArrayDeque<Long>()
+            var remaining = 0L
+            var total = selected.blocks.size
+            val exchange = CameraBootExchange(applicationContext, timing, onCommand = ::showFlashCommand, onReply = { reply ->
+                if (reply.failedRead) readFailures++
+                log(formatter.format(reply))
+            })
+            val pages = VerifiedFlash(GekkoFlashLink(exchange, key), journal).backup(source,
+                onPlan = { geometry, packets, pageCount ->
+                    packetTimes.addAll(packets.map { FlashTiming.estimateReadMillis(it, timing) })
+                    remaining = packetTimes.sum()
+                    total = pageCount
+                    val left = remaining
+                    post {
+                        flashStatus.setText(R.string.backup_working)
+                        pageMap.showPlan(geometry, packets.map { it.address until it.address + it.count })
+                        setProgress(0, pageCount, R.string.backup_progress)
+                        updateEstimate(left)
+                    }
+                },
+                onReadStart = { index -> post { pageMap.begin(index) } },
+                onRead = { index, done ->
+                    remaining -= packetTimes.removeFirst()
+                    val left = remaining
+                    post {
+                        pageMap.finish(index)
+                        setProgress(done, total, R.string.backup_progress)
+                        updateEstimate(left)
+                    }
+                },
+            )
+            if (Thread.currentThread().isInterrupted) throw InterruptedException()
+            val hex = IntelHex.encode(pages)
+            val summary = getString(R.string.backup_summary, formatTime(SystemClock.elapsedRealtime() - startedAt),
+                pages.sumOf { it.data.size }, readFailures)
+            post {
+                backupText = hex
+                appendLog(summary)
+                finishEstimate(false)
+                timeEstimate.text = summary
+            }
+            getString(R.string.backup_ready, pages.size)
+        }
+    }
+
+    private fun renderStep(step: VerifiedFlash.Step) {
+        when (step) {
+            VerifiedFlash.Step.Identify -> flashStatus.setText(R.string.flash_identify)
+            VerifiedFlash.Step.Prepare -> flashStatus.setText(R.string.flash_prepare)
+            VerifiedFlash.Step.DisableEntry -> flashStatus.setText(R.string.flash_disable)
+            VerifiedFlash.Step.PrepareSecondPage -> flashStatus.setText(R.string.flash_fallback)
+            VerifiedFlash.Step.EnableEntry -> flashStatus.setText(R.string.flash_enable)
+            is VerifiedFlash.Step.Write -> flashStatus.text = getString(R.string.flash_write, step.pages, flashAddress(step.address))
+            is VerifiedFlash.Step.Plan -> pageMap.showPlan(step.geometry,
+                step.packets.map { it.address until it.address + it.data.size })
+            is VerifiedFlash.Step.PacketStarted -> pageMap.begin(step.index)
+            is VerifiedFlash.Step.ConfirmedByRead ->
+                appendLog(getString(R.string.flash_confirmed_by_read, step.bytes, flashAddress(step.address)))
+            is VerifiedFlash.Step.Verified -> {
+                if (step.packetsDone > 0) pageMap.finish(step.packetsDone - 1)
+                setProgress(step.done, step.total)
+            }
+        }
+    }
+
+    private fun showFlashCommand(reply: GekkoBootReply) {
+        formatter.commandStatus(reply)?.let { status -> post { flashStatus.text = status } }
+    }
+
+    private fun awaitPacketRetry(failure: FlashPacketFailure, remaining: Long): Boolean {
+        val decided = CountDownLatch(1)
+        val repeat = AtomicBoolean(false)
+        runOnUiThread {
+            if (isFinishing || isDestroyed || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                decided.countDown()
+            } else {
+                pageMap.pause()
+                timeEstimate.removeCallbacks(updateCountdown)
+                timeEstimate.text = ""
+                flashStatus.text = packetFailureMessage(failure)
+                showPacketWarning(failure) { accepted ->
+                    if (accepted) updateEstimate(remaining)
+                    repeat.set(accepted)
+                    decided.countDown()
+                }
+            }
+        }
+        decided.await()
+        return repeat.get()
+    }
+
+    internal fun showPacketWarning(failure: FlashPacketFailure, onDecision: (Boolean) -> Unit) {
+        var repeat = false
+        retryDialog = AlertDialog.Builder(this)
+            .setTitle(R.string.flash_packet_warning)
+            .setMessage(packetFailureMessage(failure))
+            .setNegativeButton(R.string.cancel, null)
+            .setPositiveButton(R.string.flash_retry_packet) { _, _ -> repeat = true }
+            .create().apply {
+                setOnDismissListener {
+                    retryDialog = null
+                    onDecision(repeat)
+                }
+                show()
+            }
+    }
+
+    private fun packetFailureMessage(failure: FlashPacketFailure): String =
+        getString(if (failure.unreadable) R.string.flash_packet_unreadable else R.string.flash_packet_mismatch,
+            flashAddress(failure.address))
+
+    private fun updateEstimate(remaining: Long) {
+        val now = SystemClock.elapsedRealtime()
+        if (operationStartedAt == null) operationStartedAt = now
+        deadlineMillis = now + remaining
+        timeEstimate.removeCallbacks(updateCountdown)
+        updateCountdown.run()
+    }
+
+    private fun finishEstimate(failed: Boolean) {
+        pageMap.pause()
+        timeEstimate.removeCallbacks(updateCountdown)
+        if (failed) timeEstimate.text = ""
+        operationStartedAt = null
+    }
+
+    private fun formatTime(millis: Long): String {
+        val seconds = (millis + 999) / 1000
+        return String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60)
+    }
+
+    private fun previewPageMap(blocks: List<FlashBlock>) {
+        pageMap.showPlan(FlashGeometry.indigo17, blocks.map { it.address until it.address + it.data.size })
+    }
+
+    private fun setProgress(done: Int, total: Int, countLabel: Int = R.string.flash_progress) {
+        progressCount.text = getString(countLabel, done, total)
+    }
+
+    private fun startDiagnostic(mode: Diagnostic) {
+        val timing = readTiming() ?: return
+        val storedKey = if (mode == Diagnostic.INFO) "" else readPassword() ?: return
+        val key = storedKey.ifEmpty { LegacyProtocol.stockFlashPassword }
+        reportView.setText(when (mode) {
+            Diagnostic.TUNE -> R.string.tune_working
+            Diagnostic.TEST -> R.string.test_working
+            Diagnostic.INFO -> R.string.info_working
+        })
+        launch {
+            when (mode) {
+                Diagnostic.TUNE -> runAutotune(timing, key)
+                Diagnostic.TEST -> formatter.linkReport(timing.duration, testUnlock(timing, key))
+                Diagnostic.INFO -> {
+                    val link = GekkoFlashLink(CameraBootExchange(applicationContext, timing))
+                    val info = try {
+                        link.deviceInfo()
+                    } catch (_: NoBootReply) {
+                        return@launch getString(R.string.info_failed)
+                    }
+                    formatter.deviceInfo(info)
+                }
+            }
+        }
+    }
+
+    private fun runAutotune(timing: TransmissionSettings, key: String): String {
+        val delay = try {
+            FlashCalibration.averageNanos(CameraBootExchange(applicationContext, timing).measureExposureDelays())
+        } catch (_: NoBootReply) {
+            null
+        }
+        if (delay == null) return formatter.linkReport(null, null, autotune = true)
+        val tuned = try {
+            FlashCalibration.tunedSettings(timing, delay)
+        } catch (_: IllegalArgumentException) {
+            return formatter.linkReport(null, null, autotune = true, meanExposure = delay)
+        }
+        val value = TimingValue.format(tuned.duration)
+        val applied = CountDownLatch(1)
+        runOnUiThread {
+            try {
+                if (!isDestroyed) duration.setText(value)
+            } finally {
+                applied.countDown()
+            }
+        }
+        applied.await()
+        val reply = testUnlock(tuned.copy(preparation = 350_000_000), key)
+        return formatter.linkReport(tuned.duration, reply, autotune = true, meanExposure = delay)
+    }
+
+    private fun testUnlock(timing: TransmissionSettings, key: String): OpticalReply? {
+        val expected = GekkoBootReply(GekkoBootCommand.FLASH_UNLOCK)
+        var report: OpticalReply? = null
+        val probe = CameraBootExchange(applicationContext, timing, onReply = { report = it })
+        try {
+            probe.exchange(expected.request(password = key), expected)
+        } catch (_: NoBootReply) {
+            // The exchange already reported the camera timing, if it was available.
+        }
+        return report
+    }
+
+    private fun requestCamera(action: () -> Unit) {
+        if (worker != null || permissionAction != null || transportBusy.get()) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) action()
+        else {
+            permissionAction = action
+            cameraPermission.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun launch(onSuccess: (() -> Unit)? = null, action: () -> String) {
+        if (!transportBusy.compareAndSet(false, true)) return
+        val origin = screen
+        worker = Thread({
+            var failed = false
+            val result = try {
+                action()
+            } catch (_: InterruptedException) {
+                failed = true
+                getString(R.string.operation_cancelled)
+            } catch (error: FlashPacketFailure) {
+                failed = true
+                getString(R.string.operation_failed, packetFailureMessage(error))
+            } catch (error: Exception) {
+                failed = true
+                getString(R.string.operation_failed, failureDescription(error))
+            } finally {
+                transportBusy.set(false)
+            }
+            post {
+                worker = null
+                if (origin == Screen.FLASH) {
+                    flashStatus.text = result
+                    finishEstimate(failed)
+                    refreshPending()
+                } else {
+                    reportView.text = result
+                    refreshControls()
+                }
+                if (!failed) onSuccess?.invoke()
+            }
+        }, "Indigo optical session").also { it.start() }
+        refreshControls()
+    }
+
+    private fun stopOperation() {
+        worker?.interrupt()
+        showStatus(R.string.stopping)
+    }
+
+    private fun refreshPending() {
+        pending = try {
+            journal.load() != null
+        } catch (_: Exception) {
+            flashStatus.text = getString(R.string.operation_failed, getString(R.string.flash_invalid_journal))
+            true
+        }
+        if (pending && flashStatus.text.isEmpty()) flashStatus.setText(R.string.pending_hint)
+        refreshControls()
+    }
+
+    private fun refreshControls() {
+        val busy = worker != null
+        exportLog.isEnabled = !busy && logLines.isNotEmpty()
+        back.isEnabled = busy || screen != Screen.FLASH
+        toolbar.menu.let { for (i in 0 until it.size()) it.getItem(i).isEnabled = !busy }
+        picker.isEnabled = !busy && !readingFile
+        picker.setText(if (pending) R.string.pick_recovery_hex else R.string.pick_hex)
+        backup.isEnabled = !busy && !readingFile && !pending && selection != null
+        write.isEnabled = busy || !readingFile && (pending || selection != null)
+        write.setText(when {
+            busy -> R.string.cancel
+            pending && useRecoveryFile -> R.string.restore_flash
+            pending -> R.string.resume_flash
+            else -> R.string.start_flash
+        })
+        listOf(duration, correction, preparation, password, save, tune, test, info).forEach { it.isEnabled = !busy }
+        stopTest.visibility = if (busy) View.VISIBLE else View.GONE
+    }
+
+    private fun log(message: String) = post { appendLog(message) }
+    private fun appendLog(message: String) {
+        if (logLines.size == 240) logLines.removeFirst()
+        logLines.addLast("${clock.format(Date())}  $message")
+        runCatching { logFile.writeText(logLines.joinToString("\n", postfix = "\n")) }
+        renderLog()
+    }
+
+    private fun renderLog() {
+        val previousPosition = logScroll.scrollY
+        val atEnd = !logScroll.canScrollVertically(1)
+        logView.text = logLines.joinToString("\n\n")
+        if (atEnd) logScroll.doOnNextLayout {
+            if (logScroll.scrollY == previousPosition) logScroll.scrollTo(0, (logView.height - logScroll.height).coerceAtLeast(0))
+        }
+        copyLog.isEnabled = logLines.isNotEmpty()
+        exportLog.isEnabled = worker == null && logLines.isNotEmpty()
+    }
+
+    private fun clearLog() {
+        logLines.clear()
+        runCatching { logFile.writeText("") }
+        renderLog()
+    }
+
+    private fun saveDocument(uri: Uri, contents: String, result: Int) {
+        try {
+            checkNotNull(contentResolver.openOutputStream(uri)).bufferedWriter().use { it.write(contents) }
+            flashStatus.setText(result)
+        } catch (_: Exception) {
+            flashStatus.setText(R.string.file_save_error)
+        }
+    }
+
+    private fun describeFile(file: Selection) {
+        val estimate = FlashTiming.previewMillis(file.blocks, loadTiming(), savedPassword())
+        fileDetails.text = getString(R.string.file_checked, file.blocks.size, file.blocks.sumOf { it.data.size },
+            formatTime(estimate))
+    }
+
+    private fun copyLog() {
+        val clipboard = getSystemService(ClipboardManager::class.java)
+        clipboard.setPrimaryClip(ClipData.newPlainText("Indigo Flash", logView.text))
+        Toast.makeText(this, R.string.log_copied, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun loadTiming() = TransmissionSettings(prefs.getLong("bit", 50_000_000),
+        prefs.getLong("correction", 0), prefs.getLong("preparation", 1_000_000_000))
+    private fun saveTiming(timing: TransmissionSettings, key: String) {
+        prefs.edit().putLong("bit", timing.duration).putLong("correction", timing.correction)
+            .putLong("preparation", timing.preparation).putString("flashPassword", key).apply()
+    }
+    private fun savedPassword() = prefs.getString("flashPassword", "").orEmpty().ifEmpty { LegacyProtocol.stockFlashPassword }
+    private fun readPassword(): String? = password.text.toString().also { key ->
+        if (key.length > 29 || key.any { it !in ' '..'~' }) {
+            Toast.makeText(this, R.string.flash_password_invalid, Toast.LENGTH_LONG).show()
+            return null
+        }
+    }
+    private fun readTiming(): TransmissionSettings? = try {
+        TransmissionSettings.parse(duration.text.toString(), correction.text.toString(), preparation.text.toString()).also {
+            require(it.duration in FlashCalibration.supportedDuration)
+        }
+    } catch (_: IllegalArgumentException) {
+        Toast.makeText(this, R.string.timing_invalid, Toast.LENGTH_LONG).show()
+        null
+    }
+    private fun showTiming(timing: TransmissionSettings) {
+        duration.setText(TimingValue.format(timing.duration))
+        correction.setText(TimingValue.format(timing.correction))
+        preparation.setText(BigDecimal.valueOf(timing.preparation, 9).stripTrailingZeros().toPlainString())
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        selection?.let { outState.putString("hexUri", it.uri.toString()) }
+        outState.putBoolean("recoveryFile", useRecoveryFile)
+        outState.putString("backupHex", backupText)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onStop() {
+        worker?.interrupt()
+        retryDialog?.dismiss()
+        timeEstimate.removeCallbacks(updateCountdown)
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        (screenViews.remove(Screen.HELP) as? WebView)?.let { help ->
+            (help.parent as? ViewGroup)?.removeView(help)
+            help.destroy()
+        }
+        super.onDestroy()
+    }
+
+    private fun showStatus(message: Int) {
+        if (screen == Screen.SETTINGS) reportView.setText(message) else flashStatus.setText(message)
+    }
+
+    private fun failureDescription(error: Exception): String = when (error) {
+        is LocalizedFailure -> getString(error.messageId, *error.messageArgs)
+        is NoBootReply -> error.command?.let {
+            getString(R.string.flash_command_reply, "%02X".format(Locale.ROOT, it.code))
+        } ?: getString(R.string.flash_camera_timeout)
+        is FlashReadRejected -> getString(R.string.frame_refused, flashAddress(error.address))
+        is MultiplePageSpans -> getString(R.string.file_multiple_spans, flashAddress(error.page))
+        is RecoveryPagesMismatch -> getString(R.string.file_recovery_pages)
+        is TorchHardware.Unavailable, is CameraAccessException -> getString(R.string.flash_camera_unavailable)
+        else -> getString(R.string.operation_unknown)
+    }
+    private fun post(action: () -> Unit) = runOnUiThread { if (!isDestroyed) action() }
+    private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
+    private fun color(id: Int) = ContextCompat.getColor(this, id)
+    private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    private fun spaced(top: Int) = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) }
+    private fun label(text: String, size: Float, bold: Boolean = false, muted: Boolean = false) = TextView(this).apply {
+        this.text = text
+        textSize = size
+        setTextColor(color(if (muted) R.color.muted else R.color.ink))
+        if (bold) setTypeface(typeface, Typeface.BOLD)
+        setLineSpacing(dp(2).toFloat(), 1f)
+    }
+    private fun operationLabel(size: Float, muted: Boolean = false) = label("", size, muted = muted).apply {
+        visibility = View.GONE
+        doAfterTextChanged { visibility = if (it.isNullOrEmpty()) View.GONE else View.VISIBLE }
+    }
+    private fun logText(text: String) = label(text, 13f).apply {
+        typeface = Typeface.MONOSPACE
+        setTextIsSelectable(true)
+        setPadding(dp(10), dp(8), dp(10), dp(8))
+    }
+    private fun panel(content: (LinearLayout) -> Unit) = MaterialCardView(this).apply {
+        radius = dp(16).toFloat()
+        cardElevation = 0f
+        setCardBackgroundColor(color(R.color.panel))
+        strokeColor = color(R.color.border)
+        strokeWidth = dp(1)
+        addView(column().apply {
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            content(this)
+        }, ViewGroup.LayoutParams(-1, -2))
+    }
+    private fun scroll(content: (LinearLayout) -> Unit) = NestedScrollView(this).apply {
+        isFillViewport = true
+        addView(column().apply {
+            setPadding(dp(16), dp(14), dp(16), dp(16))
+            content(this)
+        })
+    }
+    private fun button(title: Int, outlined: Boolean = false, action: () -> Unit) = MaterialButton(this, null,
+        if (outlined) com.google.android.material.R.attr.materialButtonOutlinedStyle else com.google.android.material.R.attr.materialButtonStyle
+    ).apply {
+        setText(title)
+        minHeight = dp(48)
+        setOnClickListener { action() }
+    }
+    private fun input(parent: LinearLayout, title: Int, signed: Boolean = false, secret: Boolean = false): TextInputEditText {
+        val box = TextInputLayout(this, null, com.google.android.material.R.attr.textInputOutlinedStyle).apply {
+            hint = getString(title)
+        }
+        return TextInputEditText(box.context).apply {
+            inputType = if (secret) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            else InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or
+                (if (signed) InputType.TYPE_NUMBER_FLAG_SIGNED else 0)
+            maxLines = 1
+            box.addView(this, LinearLayout.LayoutParams(-1, -2))
+            parent.addView(box, spaced(10))
+        }
+    }
+
+    private companion object {
+        val transportBusy = AtomicBoolean()
+    }
+}
