@@ -6,7 +6,6 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.view.View
-import androidx.core.content.ContextCompat
 import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.sqrt
@@ -146,5 +145,5 @@ internal class FlashPageMap(context: Context) : View(context) {
     }
 
     private fun textBaseline(center: Float): Float = center - (paint.ascent() + paint.descent()) / 2
-    private fun color(id: Int) = ContextCompat.getColor(context, id)
+    private fun color(id: Int) = context.getColor(id)
 }

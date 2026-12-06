@@ -1,4 +1,5 @@
 <resources>
+    <style name="Theme.IndigoFlash.Platform" parent="@android:style/Theme.Material.NoActionBar" />
     <color name="canvas">#111320</color>
     <color name="panel">#1B1F32</color>
     <color name="ink">#ECEFFF</color>

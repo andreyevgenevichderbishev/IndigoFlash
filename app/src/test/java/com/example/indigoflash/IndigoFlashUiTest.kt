@@ -1,8 +1,11 @@
 package com.example.indigoflash
 
+import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.DialogInterface
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.content.res.Resources
 import android.net.Uri
@@ -11,11 +14,10 @@ import android.os.LocaleList
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebView
+import android.widget.EditText
+import android.widget.ScrollView
 import android.widget.TextView
-import androidx.appcompat.app.AlertDialog
-import androidx.core.widget.NestedScrollView
-import com.google.android.material.appbar.MaterialToolbar
-import com.google.android.material.textfield.TextInputLayout
+import android.widget.Toolbar
 import java.io.File
 import java.util.Locale
 import org.junit.Assert.assertEquals
@@ -55,7 +57,8 @@ class IndigoFlashUiTest {
         val activity = controller.get()
         val root = activity.findViewById<ViewGroup>(android.R.id.content)
         fun shown(text: String) = views(root).filterIsInstance<TextView>().single { it.text.toString() == text && it.isShown }
-        val toolbar = views(root).filterIsInstance<MaterialToolbar>().single()
+        val toolbar = views(root).filterIsInstance<Toolbar>().single()
+        assertEquals("Indigo Flash Lite", toolbar.title)
         assertFalse(views(root).filterIsInstance<TextView>().any {
             it.text.contains("Направь фонарь на вспышку и камеру")
         })
@@ -86,13 +89,12 @@ class IndigoFlashUiTest {
         assertEquals(copy.parent, export.parent)
         val journal = journalTitle.parent as ViewGroup
         assertTrue(journal.indexOfChild(journalTitle) < journal.indexOfChild(copy.parent as View))
-        val journalCard = journal.parent as View
-        val mapCard = (map.parent as View).parent as View
-        val cards = journalCard.parent as ViewGroup
-        assertEquals(cards.indexOfChild(journalCard) + 1, cards.indexOfChild(mapCard))
+        val mapCard = map.parent as View
+        val cards = journal.parent as ViewGroup
+        assertEquals(cards.indexOfChild(journal) + 1, cards.indexOfChild(mapCard))
         assertEquals(flashScreen.getChildAt(0), cards.parent)
         assertEquals("", root.findViewWithTag<TextView>("reply_log").text.toString())
-        toolbar.menu.performIdentifierAction(toolbar.menu.getItem(0).itemId, 0)
+        toolbar.menu.performIdentifierAction(R.string.settings, 0)
         assertTrue(shown("Параметры связи").isShown)
         assertTrue(shown("Автоподбор скорости").isEnabled)
         assertTrue(shown("Тест связи").isEnabled)
@@ -105,10 +107,11 @@ class IndigoFlashUiTest {
         val report = shown("Отчёт о связи")
         assertEquals("", root.findViewWithTag<TextView>("link_report").text.toString())
         val settingsViews = views(root)
-        val password = settingsViews.filterIsInstance<TextInputLayout>().last()
-        assertEquals("Пароль Flash (пусто — штатный)", password.hint.toString())
+        val password = settingsViews.filterIsInstance<EditText>().last()
+        val passwordLabel = shown("Пароль Flash (пусто — штатный)")
+        assertEquals(password.id, passwordLabel.labelFor)
         assertTrue(settingsViews.indexOf(password) > settingsViews.indexOf(report))
-        toolbar.menu.performIdentifierAction(toolbar.menu.getItem(0).itemId, 0)
+        toolbar.menu.performIdentifierAction(R.string.help, 0)
         val help = views(root).filterIsInstance<WebView>().single()
         assertEquals("file:///android_asset/manual/ru.html", shadowOf(help).lastLoadedUrl)
         val manual = activity.assets.open("manual/ru.html").bufferedReader().use { it.readText() }
@@ -117,7 +120,7 @@ class IndigoFlashUiTest {
         assertTrue(manual.contains("href=\"#hex\""))
         val connection = manual.substringAfter("<section id=\"connection\">").substringBefore("</section>")
         assertTrue(connection.substringBefore("<ol>").contains("включи авиарежим, заверши все процессы"))
-        activity.onBackPressedDispatcher.onBackPressed()
+        views(toolbar).single { it.contentDescription == activity.getString(R.string.back) }.performClick()
         assertTrue(shown("Тест связи").isShown)
         controller.pause().stop().destroy()
     }
@@ -125,7 +128,7 @@ class IndigoFlashUiTest {
     @Test fun replyLogHasItsOwnScrollableViewport() {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val root = controller.get().findViewById<ViewGroup>(android.R.id.content)
-        val log = root.findViewWithTag<NestedScrollView>("reply_log_scroll")
+        val log = root.findViewWithTag<ScrollView>("reply_log_scroll")
         root.findViewWithTag<TextView>("reply_log").text = (1..80).joinToString("\n") { "Ответ $it" }
         log.measure(View.MeasureSpec.makeMeasureSpec(320, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(230, View.MeasureSpec.EXACTLY))
@@ -134,6 +137,25 @@ class IndigoFlashUiTest {
         assertTrue(log.canScrollVertically(1))
         log.scrollTo(0, 80)
         assertEquals(80, log.scrollY)
+        controller.pause().stop().destroy()
+    }
+
+    @Test fun cameraPermissionDenialKeepsDiagnosticsAvailable() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        shadowOf(activity.application).denyPermissions(Manifest.permission.CAMERA)
+        val root = activity.findViewById<ViewGroup>(android.R.id.content)
+        views(root).filterIsInstance<Toolbar>().single().menu.performIdentifierAction(R.string.settings, 0)
+        val test = views(root).filterIsInstance<TextView>().single { it.text == activity.getString(R.string.test_link) }
+        test.performClick()
+        val request = shadowOf(activity).lastRequestedPermission
+        assertEquals(listOf(Manifest.permission.CAMERA), request.requestedPermissions.toList())
+        activity.onRequestPermissionsResult(
+            request.requestCode, request.requestedPermissions, intArrayOf(PackageManager.PERMISSION_DENIED),
+        )
+        assertEquals(activity.getString(R.string.camera_denied),
+            root.findViewWithTag<TextView>("link_report").text.toString())
+        assertTrue(test.isEnabled)
         controller.pause().stop().destroy()
     }
 
@@ -150,11 +172,11 @@ class IndigoFlashUiTest {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val activity = controller.get()
         val root = activity.findViewById<ViewGroup>(android.R.id.content)
-        val toolbar = views(root).filterIsInstance<MaterialToolbar>().single()
+        val toolbar = views(root).filterIsInstance<Toolbar>().single()
         assertEquals("en", activity.resources.displayLanguage)
         assertEquals("Write to flashlight", activity.getString(R.string.start_flash))
-        toolbar.menu.performIdentifierAction(toolbar.menu.getItem(0).itemId, 0)
-        toolbar.menu.performIdentifierAction(toolbar.menu.getItem(0).itemId, 0)
+        toolbar.menu.performIdentifierAction(R.string.settings, 0)
+        toolbar.menu.performIdentifierAction(R.string.help, 0)
         val help = views(root).filterIsInstance<WebView>().single()
         assertEquals("file:///android_asset/manual/en.html", shadowOf(help).lastLoadedUrl)
         val manual = activity.assets.open("manual/en.html").bufferedReader().use { it.readText() }
@@ -250,7 +272,7 @@ class IndigoFlashUiTest {
             assertEquals(Intent.ACTION_OPEN_DOCUMENT, picker.intent.action)
             val file = File(activity.cacheDir, "fixture.hex")
             file.writeText(contents)
-            activity.activityResultRegistry.dispatchResult(
+            shadowOf(activity).callOnActivityResult(
                 picker.requestCode, Activity.RESULT_OK, Intent().setData(Uri.fromFile(file))
             )
             for (attempt in 0 until 150) {

@@ -1,4 +1,5 @@
 <resources>
+    <string name="file_picker_unavailable">Системное окно выбора файла недоступно.</string>
     <string name="settings">Настройки</string>
     <string name="help">Справка</string>
     <string name="back">Назад</string>

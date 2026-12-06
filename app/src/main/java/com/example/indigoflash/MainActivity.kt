@@ -1,54 +1,55 @@
 package com.example.indigoflash
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraAccessException
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.OpenableColumns
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
+import android.view.Menu
 import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.activity.OnBackPressedCallback
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AlertDialog
-import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.ContextCompat
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.doOnNextLayout
-import androidx.core.widget.NestedScrollView
-import androidx.core.widget.doAfterTextChanged
-import com.google.android.material.appbar.MaterialToolbar
-import com.google.android.material.button.MaterialButton
-import com.google.android.material.card.MaterialCardView
-import com.google.android.material.textfield.TextInputEditText
-import com.google.android.material.textfield.TextInputLayout
-import java.math.BigDecimal
+import android.widget.Toolbar
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import java.io.File
+import java.math.BigDecimal
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : Activity() {
     private enum class Screen { FLASH, SETTINGS, HELP }
     private enum class Diagnostic { TUNE, TEST, INFO }
     private data class Selection(val uri: Uri, val name: String, val blocks: List<FlashBlock>)
@@ -70,13 +71,15 @@ class MainActivity : AppCompatActivity() {
     private var permissionAction: (() -> Unit)? = null
     private var retryDialog: AlertDialog? = null
     private var backupText: String? = null
+    private var started = false
+    private var backRegistered = false
+    private val backCallback by lazy { OnBackInvokedCallback(::navigateBack) }
 
-    private lateinit var toolbar: MaterialToolbar
+    private lateinit var toolbar: Toolbar
     private lateinit var host: FrameLayout
-    private lateinit var back: OnBackPressedCallback
-    private lateinit var picker: MaterialButton
-    private lateinit var backup: MaterialButton
-    private lateinit var write: MaterialButton
+    private lateinit var picker: Button
+    private lateinit var backup: Button
+    private lateinit var write: Button
     private lateinit var selectedFile: TextView
     private lateinit var fileDetails: TextView
     private lateinit var flashStatus: TextView
@@ -95,48 +98,36 @@ class MainActivity : AppCompatActivity() {
         }
     }
     private lateinit var logView: TextView
-    private lateinit var logScroll: NestedScrollView
-    private lateinit var copyLog: MaterialButton
-    private lateinit var exportLog: MaterialButton
-    private lateinit var duration: TextInputEditText
-    private lateinit var correction: TextInputEditText
-    private lateinit var preparation: TextInputEditText
-    private lateinit var password: TextInputEditText
-    private lateinit var save: MaterialButton
-    private lateinit var tune: MaterialButton
-    private lateinit var test: MaterialButton
-    private lateinit var info: MaterialButton
-    private lateinit var stopTest: MaterialButton
+    private lateinit var logScroll: ScrollView
+    private lateinit var copyLog: Button
+    private lateinit var exportLog: Button
+    private lateinit var duration: EditText
+    private lateinit var correction: EditText
+    private lateinit var preparation: EditText
+    private lateinit var password: EditText
+    private lateinit var save: Button
+    private lateinit var tune: Button
+    private lateinit var test: Button
+    private lateinit var info: Button
+    private lateinit var stopTest: Button
     private lateinit var reportView: TextView
-
-    private val openDocument = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri?.let {
-            runCatching { contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-            loadHex(it)
-        }
-    }
-    private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        val action = permissionAction
-        permissionAction = null
-        if (granted) action?.invoke() else showStatus(R.string.camera_denied)
-    }
-    private val createBackupDocument = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        val contents = backupText
-        backupText = null
-        if (uri != null && contents != null) saveDocument(uri, contents, R.string.backup_saved)
-    }
-    private val createLogDocument = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
-        if (uri != null) saveDocument(uri, logLines.joinToString("\n", postfix = "\n"), R.string.log_saved)
-    }
 
     override fun attachBaseContext(newBase: Context) = super.attachBaseContext(newBase.indigoLocalized())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        WindowCompat.setDecorFitsSystemWindows(window, false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val root = column().apply { setBackgroundColor(color(R.color.canvas)) }
-        toolbar = MaterialToolbar(this).apply {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+            root.setOnApplyWindowInsetsListener { view, insets ->
+                val types = WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime()
+                val safe = insets.getInsets(types)
+                view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+                insets
+            }
+        }
+        toolbar = Toolbar(this).apply {
             setTitleTextColor(color(R.color.ink))
             setBackgroundColor(color(R.color.panel))
             setNavigationContentDescription(R.string.back)
@@ -146,18 +137,8 @@ class MainActivity : AppCompatActivity() {
         host = FrameLayout(this)
         root.addView(host, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
-        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
-            val system = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
-            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
-            view.setPadding(system.left, system.top, system.right, maxOf(ime.bottom, system.bottom))
-            insets
-        }
         screenViews[Screen.FLASH] = flashScreen()
         screenViews[Screen.SETTINGS] = settingsScreen()
-        back = object : OnBackPressedCallback(false) {
-            override fun handleOnBackPressed() = navigateBack()
-        }
-        onBackPressedDispatcher.addCallback(this, back)
         show(Screen.FLASH)
         backupText = savedInstanceState?.getString("backupHex")
         runCatching { logFile.readLines().takeLast(240) }.getOrNull()?.let { previous ->
@@ -185,9 +166,9 @@ class MainActivity : AppCompatActivity() {
             card.addView(selectedFile, spaced(10))
             fileDetails = label("", 13f, muted = true)
             card.addView(fileDetails, spaced(2))
-            picker = button(R.string.pick_hex, outlined = true) { openDocument.launch(arrayOf("*/*")) }
+            picker = button(R.string.pick_hex, secondary = true, ::pickHex)
             card.addView(picker, spaced(12))
-            backup = button(R.string.backup_create, outlined = true) { requestCamera(::startBackup) }
+            backup = button(R.string.backup_create, secondary = true) { requestCamera(::startBackup) }
             card.addView(backup, spaced(4))
             write = button(R.string.start_flash) {
                 if (worker != null) stopOperation() else requestCamera(::startFlash)
@@ -197,16 +178,17 @@ class MainActivity : AppCompatActivity() {
         body.addView(panel { card ->
             card.addView(label(getString(R.string.log_title), 18f, bold = true), LinearLayout.LayoutParams(-1, -2))
             val actions = LinearLayout(this@MainActivity)
-            copyLog = button(R.string.log_copy, outlined = true, ::copyLog).apply { isEnabled = false }
+            copyLog = button(R.string.log_copy, secondary = true, ::copyLog).apply { isEnabled = false }
             actions.addView(copyLog, LinearLayout.LayoutParams(0, -2, 1f))
-            exportLog = button(R.string.log_save, outlined = true) { createLogDocument.launch("indigo-flash.txt") }
+            exportLog = button(R.string.log_save, secondary = true) { createDocument(EXPORT_LOG, "text/plain", "indigo-flash.txt") }
                 .apply { isEnabled = false }
             actions.addView(exportLog, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(8) })
             card.addView(actions, spaced(4))
             logView = logText("").apply { tag = "reply_log" }
-            logScroll = NestedScrollView(this@MainActivity).apply {
+            logScroll = ScrollView(this@MainActivity).apply {
                 tag = "reply_log_scroll"
                 isFillViewport = true
+                isNestedScrollingEnabled = true
                 isVerticalScrollBarEnabled = true
                 setBackgroundColor(color(R.color.log_background))
                 addView(logView)
@@ -238,11 +220,15 @@ class MainActivity : AppCompatActivity() {
         timeEstimate = operationLabel(12f, muted = true).apply { tag = "flash_eta" }
         addView(timeEstimate, spaced(2))
         val labels = listOf(flashStatus, progressCount, timeEstimate)
-        labels.forEach { label ->
-            label.doAfterTextChanged {
-                visibility = if (labels.any { it.text.isNotEmpty() }) View.VISIBLE else View.GONE
+        val watcher = object : TextWatcher {
+            override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(text: Editable?) {
+                for (label in labels) label.visibility = if (label.text.isNullOrEmpty()) View.GONE else View.VISIBLE
+                this@apply.visibility = if (labels.any { it.visibility == View.VISIBLE }) View.VISIBLE else View.GONE
             }
         }
+        labels.forEach { it.addTextChangedListener(watcher) }
     }
 
     private fun settingsScreen() = scroll { body ->
@@ -252,7 +238,7 @@ class MainActivity : AppCompatActivity() {
             correction = input(card, R.string.timing_correction, signed = true)
             preparation = input(card, R.string.preparation)
             showTiming(loadTiming())
-            save = button(R.string.save, outlined = true) {
+            save = button(R.string.save, secondary = true) {
                 val timing = readTiming()
                 val key = readPassword()
                 if (timing != null && key != null) {
@@ -262,12 +248,12 @@ class MainActivity : AppCompatActivity() {
             }
             card.addView(save, spaced(12))
             tune = button(R.string.tune) { requestCamera { startDiagnostic(Diagnostic.TUNE) } }
-            test = button(R.string.test_link, outlined = true) { requestCamera { startDiagnostic(Diagnostic.TEST) } }
-            info = button(R.string.read_device_info, outlined = true) { requestCamera { startDiagnostic(Diagnostic.INFO) } }
+            test = button(R.string.test_link, secondary = true) { requestCamera { startDiagnostic(Diagnostic.TEST) } }
+            info = button(R.string.read_device_info, secondary = true) { requestCamera { startDiagnostic(Diagnostic.INFO) } }
             card.addView(tune, spaced(10))
             card.addView(test, spaced(8))
             card.addView(info, spaced(8))
-            stopTest = button(R.string.cancel, outlined = true, ::stopOperation).apply { visibility = View.GONE }
+            stopTest = button(R.string.cancel, secondary = true, ::stopOperation).apply { visibility = View.GONE }
             card.addView(stopTest, spaced(8))
         })
         body.addView(panel { card ->
@@ -282,7 +268,7 @@ class MainActivity : AppCompatActivity() {
             password = input(card, R.string.flash_password, secret = true)
             password.setText(prefs.getString("flashPassword", "").orEmpty())
         }, spaced(14))
-    }
+    }.apply { isFocusableInTouchMode = true }
 
     private fun helpScreen() = WebView(this).apply {
         setBackgroundColor(color(R.color.canvas))
@@ -301,11 +287,11 @@ class MainActivity : AppCompatActivity() {
         val view = if (target == Screen.HELP) screenViews.getOrPut(target, ::helpScreen) else screenViews.getValue(target)
         host.addView(view, FrameLayout.LayoutParams(-1, -1))
         toolbar.title = when (target) {
-            Screen.FLASH -> "Indigo Flash"
+            Screen.FLASH -> getString(R.string.app_name)
             Screen.SETTINGS -> getString(R.string.settings)
             Screen.HELP -> getString(R.string.help)
         }
-        toolbar.navigationIcon = if (target == Screen.FLASH) null else ContextCompat.getDrawable(this, R.drawable.ic_back)
+        toolbar.navigationIcon = if (target == Screen.FLASH) null else getDrawable(R.drawable.ic_back)
         toolbar.menu.clear()
         if (target == Screen.FLASH) menu(R.string.settings, R.drawable.ic_settings) { show(Screen.SETTINGS) }
         if (target != Screen.HELP) menu(R.string.help, R.drawable.ic_help) { show(Screen.HELP) }
@@ -314,9 +300,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun menu(title: Int, icon: Int, action: () -> Unit) {
-        toolbar.menu.add(title).apply {
+        toolbar.menu.add(Menu.NONE, title, Menu.NONE, title).apply {
             setIcon(icon)
-            setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+            setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
             setOnMenuItemClickListener { if (worker == null) action(); true }
         }
     }
@@ -325,6 +311,65 @@ class MainActivity : AppCompatActivity() {
         if (worker != null) stopOperation()
         else if (screen == Screen.HELP) show(previousScreen)
         else if (screen != Screen.FLASH) show(Screen.FLASH)
+    }
+
+    @SuppressLint("GestureBackNavigation")
+    @Deprecated("Used by Android before API 33. Newer versions use OnBackInvokedDispatcher.")
+    override fun onBackPressed() {
+        if (worker != null || screen != Screen.FLASH) navigateBack() else super.onBackPressed()
+    }
+
+    private fun updateBackCallback(enabled: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && backRegistered != enabled) {
+            if (enabled) {
+                onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback)
+            } else onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCallback)
+            backRegistered = enabled
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun pickHex() {
+        try {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                type = "*/*"
+                addCategory(Intent.CATEGORY_OPENABLE)
+            }, PICK_HEX)
+        } catch (_: ActivityNotFoundException) {
+            showStatus(R.string.file_picker_unavailable)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun createDocument(request: Int, mimeType: String, filename: String) {
+        try {
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                type = mimeType
+                addCategory(Intent.CATEGORY_OPENABLE)
+                putExtra(Intent.EXTRA_TITLE, filename)
+            }, request)
+        } catch (_: ActivityNotFoundException) {
+            if (request == EXPORT_BACKUP) backupText = null
+            showStatus(R.string.file_picker_unavailable)
+        }
+    }
+
+    @Deprecated("Handles results from the system document picker")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        val uri = data?.data?.takeIf { resultCode == RESULT_OK }
+        when (requestCode) {
+            PICK_HEX -> if (uri != null) {
+                runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+                loadHex(uri)
+            }
+            EXPORT_BACKUP -> {
+                val contents = backupText
+                backupText = null
+                if (uri != null && contents != null) saveDocument(uri, contents, R.string.backup_saved)
+            }
+            EXPORT_LOG -> if (uri != null) saveDocument(uri, logLines.joinToString("\n", postfix = "\n"), R.string.log_saved)
+        }
     }
 
     private fun loadHex(uri: Uri) {
@@ -449,7 +494,7 @@ class MainActivity : AppCompatActivity() {
         previewPageMap(selected.blocks)
         updateCountdown.run()
         launch(onSuccess = {
-            createBackupDocument.launch(selected.name.substringBeforeLast('.') + "-restore.hex")
+            createDocument(EXPORT_BACKUP, "application/octet-stream", selected.name.substringBeforeLast('.') + "-restore.hex")
         }) {
             var readFailures = 0
             val packetTimes = ArrayDeque<Long>()
@@ -525,7 +570,7 @@ class MainActivity : AppCompatActivity() {
         val decided = CountDownLatch(1)
         val repeat = AtomicBoolean(false)
         runOnUiThread {
-            if (isFinishing || isDestroyed || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+            if (isFinishing || isDestroyed || !started) {
                 decided.countDown()
             } else {
                 pageMap.pause()
@@ -657,11 +702,20 @@ class MainActivity : AppCompatActivity() {
 
     private fun requestCamera(action: () -> Unit) {
         if (worker != null || permissionAction != null || transportBusy.get()) return
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) action()
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) action()
         else {
             permissionAction = action
-            cameraPermission.launch(Manifest.permission.CAMERA)
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), CAMERA_PERMISSION)
         }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != CAMERA_PERMISSION) return
+        val action = permissionAction
+        permissionAction = null
+        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) action?.invoke()
+        else showStatus(R.string.camera_denied)
     }
 
     private fun launch(onSuccess: (() -> Unit)? = null, action: () -> String) {
@@ -718,7 +772,7 @@ class MainActivity : AppCompatActivity() {
     private fun refreshControls() {
         val busy = worker != null
         exportLog.isEnabled = !busy && logLines.isNotEmpty()
-        back.isEnabled = busy || screen != Screen.FLASH
+        updateBackCallback(busy || screen != Screen.FLASH)
         toolbar.menu.let { for (i in 0 until it.size()) it.getItem(i).isEnabled = !busy }
         picker.isEnabled = !busy && !readingFile
         picker.setText(if (pending) R.string.pick_recovery_hex else R.string.pick_hex)
@@ -746,9 +800,17 @@ class MainActivity : AppCompatActivity() {
         val previousPosition = logScroll.scrollY
         val atEnd = !logScroll.canScrollVertically(1)
         logView.text = logLines.joinToString("\n\n")
-        if (atEnd) logScroll.doOnNextLayout {
-            if (logScroll.scrollY == previousPosition) logScroll.scrollTo(0, (logView.height - logScroll.height).coerceAtLeast(0))
-        }
+        if (atEnd) logView.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
+            override fun onLayoutChange(
+                view: View, left: Int, top: Int, right: Int, bottom: Int,
+                oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int,
+            ) {
+                view.removeOnLayoutChangeListener(this)
+                if (logScroll.scrollY == previousPosition) {
+                    logScroll.scrollTo(0, (logView.height - logScroll.height).coerceAtLeast(0))
+                }
+            }
+        })
         copyLog.isEnabled = logLines.isNotEmpty()
         exportLog.isEnabled = worker == null && logLines.isNotEmpty()
     }
@@ -776,7 +838,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun copyLog() {
         val clipboard = getSystemService(ClipboardManager::class.java)
-        clipboard.setPrimaryClip(ClipData.newPlainText("Indigo Flash", logView.text))
+        clipboard.setPrimaryClip(ClipData.newPlainText(getString(R.string.app_name), logView.text))
         Toast.makeText(this, R.string.log_copied, Toast.LENGTH_SHORT).show()
     }
 
@@ -814,7 +876,13 @@ class MainActivity : AppCompatActivity() {
         super.onSaveInstanceState(outState)
     }
 
+    override fun onStart() {
+        super.onStart()
+        started = true
+    }
+
     override fun onStop() {
+        started = false
         worker?.interrupt()
         retryDialog?.dismiss()
         timeEstimate.removeCallbacks(updateCountdown)
@@ -822,6 +890,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        updateBackCallback(false)
         (screenViews.remove(Screen.HELP) as? WebView)?.let { help ->
             (help.parent as? ViewGroup)?.removeView(help)
             help.destroy()
@@ -846,7 +915,7 @@ class MainActivity : AppCompatActivity() {
     }
     private fun post(action: () -> Unit) = runOnUiThread { if (!isDestroyed) action() }
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
-    private fun color(id: Int) = ContextCompat.getColor(this, id)
+    private fun color(id: Int) = getColor(id)
     private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
     private fun spaced(top: Int) = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) }
     private fun label(text: String, size: Float, bold: Boolean = false, muted: Boolean = false) = TextView(this).apply {
@@ -858,53 +927,57 @@ class MainActivity : AppCompatActivity() {
     }
     private fun operationLabel(size: Float, muted: Boolean = false) = label("", size, muted = muted).apply {
         visibility = View.GONE
-        doAfterTextChanged { visibility = if (it.isNullOrEmpty()) View.GONE else View.VISIBLE }
     }
     private fun logText(text: String) = label(text, 13f).apply {
         typeface = Typeface.MONOSPACE
         setTextIsSelectable(true)
         setPadding(dp(10), dp(8), dp(10), dp(8))
     }
-    private fun panel(content: (LinearLayout) -> Unit) = MaterialCardView(this).apply {
-        radius = dp(16).toFloat()
-        cardElevation = 0f
-        setCardBackgroundColor(color(R.color.panel))
-        strokeColor = color(R.color.border)
-        strokeWidth = dp(1)
-        addView(column().apply {
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            content(this)
-        }, ViewGroup.LayoutParams(-1, -2))
+    private fun panel(content: (LinearLayout) -> Unit) = column().apply {
+        background = GradientDrawable().apply {
+            cornerRadius = dp(16).toFloat()
+            setColor(color(R.color.panel))
+            setStroke(dp(1), color(R.color.border))
+        }
+        setPadding(dp(16), dp(14), dp(16), dp(14))
+        content(this)
     }
-    private fun scroll(content: (LinearLayout) -> Unit) = NestedScrollView(this).apply {
+    private fun scroll(content: (LinearLayout) -> Unit) = ScrollView(this).apply {
         isFillViewport = true
         addView(column().apply {
             setPadding(dp(16), dp(14), dp(16), dp(16))
             content(this)
         })
     }
-    private fun button(title: Int, outlined: Boolean = false, action: () -> Unit) = MaterialButton(this, null,
-        if (outlined) com.google.android.material.R.attr.materialButtonOutlinedStyle else com.google.android.material.R.attr.materialButtonStyle
-    ).apply {
+    private fun button(title: Int, secondary: Boolean = false, action: () -> Unit) = Button(this).apply {
         setText(title)
+        isAllCaps = false
         minHeight = dp(48)
+        if (!secondary) {
+            val states = arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf())
+            backgroundTintList = ColorStateList(states, intArrayOf(color(R.color.border), color(R.color.accent)))
+            setTextColor(ColorStateList(states, intArrayOf(color(R.color.muted), color(R.color.on_accent))))
+        }
         setOnClickListener { action() }
     }
-    private fun input(parent: LinearLayout, title: Int, signed: Boolean = false, secret: Boolean = false): TextInputEditText {
-        val box = TextInputLayout(this, null, com.google.android.material.R.attr.textInputOutlinedStyle).apply {
-            hint = getString(title)
-        }
-        return TextInputEditText(box.context).apply {
+    private fun input(parent: LinearLayout, title: Int, signed: Boolean = false, secret: Boolean = false): EditText {
+        val field = EditText(this).apply {
+            id = View.generateViewId()
             inputType = if (secret) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             else InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or
                 (if (signed) InputType.TYPE_NUMBER_FLAG_SIGNED else 0)
-            maxLines = 1
-            box.addView(this, LinearLayout.LayoutParams(-1, -2))
-            parent.addView(box, spaced(10))
+            setSingleLine(true)
         }
+        parent.addView(label(getString(title), 13f, muted = true).apply { labelFor = field.id }, spaced(10))
+        parent.addView(field, LinearLayout.LayoutParams(-1, -2))
+        return field
     }
 
     private companion object {
+        const val PICK_HEX = 1
+        const val EXPORT_BACKUP = 2
+        const val EXPORT_LOG = 3
+        const val CAMERA_PERMISSION = 4
         val transportBusy = AtomicBoolean()
     }
 }
