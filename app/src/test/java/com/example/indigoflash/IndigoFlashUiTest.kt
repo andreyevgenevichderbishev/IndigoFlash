@@ -8,20 +8,29 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.content.res.Resources
+import android.graphics.ImageFormat
+import android.graphics.Rect
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.net.Uri
 import android.os.Looper
 import android.os.LocaleList
+import android.util.Size
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebView
 import android.widget.EditText
+import android.widget.Button
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toolbar
 import java.io.File
+import java.io.StringWriter
 import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -31,6 +40,8 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowDialog
+import org.robolectric.shadows.ShadowCameraCharacteristics
+import org.robolectric.shadows.StreamConfigurationMapBuilder
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "ru")
@@ -58,7 +69,7 @@ class IndigoFlashUiTest {
         val root = activity.findViewById<ViewGroup>(android.R.id.content)
         fun shown(text: String) = views(root).filterIsInstance<TextView>().single { it.text.toString() == text && it.isShown }
         val toolbar = views(root).filterIsInstance<Toolbar>().single()
-        assertEquals("Indigo Flash Lite", toolbar.title)
+        assertEquals("Indigo Flash Ext", toolbar.title)
         assertFalse(views(root).filterIsInstance<TextView>().any {
             it.text.contains("Направь фонарь на вспышку и камеру")
         })
@@ -157,6 +168,110 @@ class IndigoFlashUiTest {
             root.findViewWithTag<TextView>("link_report").text.toString())
         assertTrue(test.isEnabled)
         controller.pause().stop().destroy()
+    }
+
+    @Test fun opensCameraOptionsAndDetailedReportFromSettings() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        val root = activity.findViewById<ViewGroup>(android.R.id.content)
+        views(root).filterIsInstance<Toolbar>().single().menu.performIdentifierAction(R.string.settings, 0)
+        root.findViewWithTag<Button>("receiver_settings").performClick()
+        val dialog = ShadowDialog.getLatestDialog() as AlertDialog
+        assertTrue(dialog.isShowing)
+        val editor = ReceiverPreferences(activity)
+        val defaults = editor.load("0")
+        assertEquals(ReceiverExposure.SHORT, defaults.exposure)
+        assertEquals(setOf(CameraProcessing.LINEAR), defaults.processing)
+        editor.save("0", ReceiverSettings(Size(640, 480), ReceiverExposure.LONG, setOf(CameraProcessing.DAYLIGHT)))
+        assertEquals(Size(640, 480), ReceiverPreferences(activity).load("0").size)
+        assertEquals(null, ReceiverPreferences(activity).load("1").size)
+        dialog.dismiss()
+
+        val settings = views(root)
+        val details = settings.filterIsInstance<Button>().single { it.text == activity.getString(R.string.details_title) }
+        val linkReport = root.findViewWithTag<TextView>("link_report")
+        assertSame(linkReport.parent, details.parent)
+        assertTrue(settings.indexOf(linkReport) < settings.indexOf(details))
+        details.performClick()
+        assertTrue(views(root).filterIsInstance<TextView>().any { it.text.toString() == activity.getString(R.string.details_empty) })
+        assertTrue(views(root).filterIsInstance<TextView>().any { it.text == activity.getString(R.string.details_camera_list) })
+        controller.pause().stop().destroy()
+    }
+
+    @Test fun detailedCaptureExportsSignalAndAllDecoderResults() {
+        val raw = object : OpticalSamples {
+            override val size = 3
+            override fun time(index: Int) = 2_000_000L + index * 250_000L
+            override fun light(index: Int) = if (index == 1) 240.0 else 4.0
+        }
+        val info = CameraCaptureInfo("0", Size(640, 480), setOf(CameraProcessing.LINEAR),
+            500_000, null, 30.0, 6, 5, 123L, 456L, 789L)
+        val details = OpticalCaptureDetails(info, raw)
+        val expected = GekkoBootReply(GekkoBootCommand.FLASH_UNLOCK)
+        val result = OpticalSignal.Analysis(25_000_000.0, 0.0, 2, listOf(0x81, 0x55, 0x2a),
+            complete = true, expectedReplyId = 0x81)
+        val decode = RollingShutterReplyDecoder.Outcome(null, null, 236.0, 2,
+            phaseVote = result, recoveryTried = true)
+        val reply = OpticalReply(expected, 25_000_000, FlashCalibration.Attempt(result.bytes, 123L, decode),
+            null, details)
+        val csv = StringWriter().apply { details.writeCsv(reply, this) }.toString()
+        assertTrue(csv.contains("# phase_vote_hex,\"81 55 2A\""))
+        assertTrue(csv.contains("# center_vote_hex,\"\""))
+        assertTrue(csv.contains("sensor_timestamp_ns,time_from_first_ns,luma_y"))
+        assertTrue(csv.contains("2250000,250000,240.0"))
+        assertEquals(500_000L, details.graph?.span)
+        val report = DetailedOpticalReport(RuntimeEnvironment.getApplication()).describe(reply)
+        assertTrue(report.contains("Перебор фазы · 81 55 2A"))
+        assertTrue(report.contains("Голосование по центру бита"))
+    }
+
+    @Test fun receiverChoiceIsBesideConnectionSettingsAndPersistsAcrossRestarts() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        val manager = activity.getSystemService(CameraManager::class.java)
+        val cameraManager = shadowOf(manager)
+        for ((id, direction) in listOf("0" to CameraCharacteristics.LENS_FACING_BACK,
+            "1" to CameraCharacteristics.LENS_FACING_FRONT)) {
+            val characteristics = ShadowCameraCharacteristics.newCameraCharacteristics()
+            val metadata = shadowOf(characteristics)
+            metadata.set(CameraCharacteristics.LENS_FACING, direction)
+            metadata.set(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE, Rect(0, 0, 4000, 3000))
+            metadata.set(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP,
+                StreamConfigurationMapBuilder.newBuilder().addOutputSize(ImageFormat.YUV_420_888, Size(640, 480)).build())
+            cameraManager.addCamera(id, characteristics)
+        }
+
+        fun openSettings(activity: MainActivity): Button {
+            val root = activity.findViewById<ViewGroup>(android.R.id.content)
+            views(root).filterIsInstance<Toolbar>().single().menu.performIdentifierAction(R.string.settings, 0)
+            val title = views(root).filterIsInstance<TextView>().single { it.text == activity.getString(R.string.timing_title) }
+            val button = root.findViewWithTag<Button>("receiver_camera_choice")
+            val row = title.parent as ViewGroup
+            assertEquals(row, button.parent)
+            assertEquals(row.indexOfChild(title) + 1, row.indexOfChild(button))
+            return button
+        }
+
+        val button = openSettings(activity)
+        assertEquals(activity.getString(R.string.receiver_camera_auto_button), button.text)
+        assertEquals("0", OpticalReceiver.select(manager, null).id)
+        assertEquals("1", OpticalReceiver.select(manager, "1").id)
+        button.performClick()
+        val list = (ShadowDialog.getLatestDialog() as AlertDialog).listView
+        val option = (0 until list.adapter.count).single {
+            list.adapter.getItem(it) == activity.getString(R.string.receiver_camera_front, "1")
+        }
+        list.performItemClick(list.adapter.getView(option, null, list), option, list.adapter.getItemId(option))
+        assertEquals(activity.getString(R.string.receiver_camera_id, "1"), button.text)
+        controller.pause().stop().destroy()
+
+        val reopened = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val savedChoice = openSettings(reopened.get())
+        assertEquals(reopened.get().getString(R.string.receiver_camera_id, "1"), savedChoice.text)
+        cameraManager.removeCamera("1")
+        val failure = assertThrows(FlashStateFailure::class.java) { OpticalReceiver.select(manager, "1") }
+        assertEquals(R.string.flash_selected_camera_unavailable, failure.messageId)
+        reopened.pause().stop().destroy()
     }
 
     @Test fun showsTheCurrentFlashCommand() {

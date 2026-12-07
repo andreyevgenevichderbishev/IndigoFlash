@@ -14,6 +14,8 @@ import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraAccessException
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -21,21 +23,27 @@ import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.text.Editable
 import android.text.InputType
+import android.text.TextUtils
 import android.text.TextWatcher
+import android.view.Gravity
 import android.view.Menu
 import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import android.widget.Toolbar
@@ -50,11 +58,12 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : Activity() {
-    private enum class Screen { FLASH, SETTINGS, HELP }
+    private enum class Screen { FLASH, SETTINGS, DETAILS, HELP }
     private enum class Diagnostic { TUNE, TEST, INFO }
     private data class Selection(val uri: Uri, val name: String, val blocks: List<FlashBlock>)
 
     private val prefs by lazy { getSharedPreferences("optical-timing", Context.MODE_PRIVATE) }
+    private val receiverPreferences by lazy { ReceiverPreferences(this) }
     private val journal by lazy { AndroidFlashJournal(applicationContext) }
     private val formatter by lazy { FlashReplyFormatter(this) }
     private val logLines = ArrayDeque<String>()
@@ -69,8 +78,11 @@ class MainActivity : Activity() {
     private var useRecoveryFile = false
     private var worker: Thread? = null
     private var permissionAction: (() -> Unit)? = null
+    private var cameraDialog: AlertDialog? = null
     private var retryDialog: AlertDialog? = null
     private var backupText: String? = null
+    @Volatile private var lastOpticalReply: OpticalReply? = null
+    private var pendingCsvReply: OpticalReply? = null
     private var started = false
     private var backRegistered = false
     private val backCallback by lazy { OnBackInvokedCallback(::navigateBack) }
@@ -105,6 +117,9 @@ class MainActivity : Activity() {
     private lateinit var correction: EditText
     private lateinit var preparation: EditText
     private lateinit var password: EditText
+    private lateinit var cameraChoice: Button
+    private lateinit var cameraOptions: Button
+    private lateinit var detailsButton: Button
     private lateinit var save: Button
     private lateinit var tune: Button
     private lateinit var test: Button
@@ -233,7 +248,21 @@ class MainActivity : Activity() {
 
     private fun settingsScreen() = scroll { body ->
         body.addView(panel { card ->
-            card.addView(label(getString(R.string.timing_title), 18f, bold = true))
+            val heading = LinearLayout(this@MainActivity).apply { gravity = Gravity.CENTER_VERTICAL }
+            heading.addView(label(getString(R.string.timing_title), 18f, bold = true), LinearLayout.LayoutParams(0, -2, 1f))
+            cameraChoice = button(R.string.receiver_camera_auto_button, secondary = true, ::showCameraChoice).apply {
+                tag = "receiver_camera_choice"
+                maxWidth = dp(154)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            updateCameraChoice()
+            heading.addView(cameraChoice, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
+            card.addView(heading, LinearLayout.LayoutParams(-1, -2))
+            cameraOptions = button(R.string.camera_options, secondary = true, ::showReceiverSettings).apply {
+                tag = "receiver_settings"
+            }
+            card.addView(cameraOptions, spaced(4))
             duration = input(card, R.string.bit_duration)
             correction = input(card, R.string.timing_correction, signed = true)
             preparation = input(card, R.string.preparation)
@@ -263,12 +292,139 @@ class MainActivity : Activity() {
                 accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             }
             card.addView(reportView, spaced(8))
+            detailsButton = button(R.string.details_title, secondary = true) { show(Screen.DETAILS) }
+            card.addView(detailsButton, spaced(8))
         }, spaced(14))
         body.addView(panel { card ->
             password = input(card, R.string.flash_password, secret = true)
             password.setText(prefs.getString("flashPassword", "").orEmpty())
         }, spaced(14))
     }.apply { isFocusableInTouchMode = true }
+
+    private fun showCameraChoice() {
+        val manager = getSystemService(CameraManager::class.java)
+        val cameras = try {
+            manager?.let { OpticalReceiver.available(it) }.orEmpty().filter { it.hasSensorGeometry }
+        } catch (_: CameraAccessException) {
+            emptyList()
+        } catch (_: SecurityException) {
+            emptyList()
+        }
+        val options = listOf(getString(R.string.receiver_camera_auto)) + cameras.map { camera ->
+            getString(when (camera.facing) {
+                CameraCharacteristics.LENS_FACING_BACK -> R.string.receiver_camera_rear
+                CameraCharacteristics.LENS_FACING_FRONT -> R.string.receiver_camera_front
+                CameraCharacteristics.LENS_FACING_EXTERNAL -> R.string.receiver_camera_external
+                else -> R.string.receiver_camera_id
+            }, camera.id)
+        }
+        val ids = listOf(null) + cameras.map { it.id }
+        cameraDialog = AlertDialog.Builder(this)
+            .setTitle(R.string.receiver_camera_title)
+            .setSingleChoiceItems(options.toTypedArray(), ids.indexOf(selectedCameraId())) { dialog, choice ->
+                prefs.edit().putString(RECEIVER_CAMERA_ID, ids[choice]).apply()
+                updateCameraChoice()
+                dialog.dismiss()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+        cameraDialog?.setOnDismissListener { cameraDialog = null }
+    }
+
+    private fun selectedCameraId() = prefs.getString(RECEIVER_CAMERA_ID, null)
+
+    private fun updateCameraChoice() {
+        val id = selectedCameraId()
+        cameraChoice.text = if (id == null) getString(R.string.receiver_camera_auto_button)
+            else getString(R.string.receiver_camera_id, id)
+    }
+
+    private fun showReceiverSettings() {
+        val receiver = runCatching {
+            getSystemService(CameraManager::class.java)?.let { OpticalReceiver.select(it, selectedCameraId()) }
+        }.getOrNull()
+        val saved = receiverPreferences.load(receiver?.id)
+        val sizes = listOf(null) + receiver?.sizes.orEmpty()
+        val content = column().apply { setPadding(dp(20), dp(8), dp(20), dp(12)) }
+        val resolution = addCameraSelector(content, R.string.camera_resolution,
+            sizes.map { it?.toString() ?: getString(R.string.receiver_camera_auto) })
+        resolution.setSelection(sizes.indexOf(saved.size).coerceAtLeast(0))
+        resolution.isEnabled = sizes.size > 1
+        val exposure = addCameraSelector(content, R.string.camera_exposure,
+            ReceiverExposure.entries.map { getString(it.label) })
+        exposure.setSelection(saved.exposure.ordinal)
+        exposure.isEnabled = receiver?.supportsManualExposure == true
+        val checks = CameraProcessing.entries.associateWith { option ->
+            CheckBox(this).apply {
+                isChecked = option in saved.processing
+                content.addView(this, LinearLayout.LayoutParams(-1, -2))
+            }
+        }
+        fun updateProcessingControls() {
+            val manual = exposure.isEnabled && exposure.selectedItemPosition != ReceiverExposure.AUTO.ordinal
+            checks.forEach { (option, box) ->
+                val supported = receiver?.let { option.supported(it.characteristics, manual) } == true
+                box.isEnabled = supported
+                box.text = if (supported) getString(option.label)
+                    else getString(R.string.camera_option_unavailable, getString(option.label))
+            }
+        }
+        updateProcessingControls()
+        exposure.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) = updateProcessingControls()
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+        cameraDialog = AlertDialog.Builder(this)
+            .setTitle(R.string.camera_options)
+            .setView(ScrollView(this).apply { addView(content) })
+            .setNegativeButton(R.string.cancel, null)
+            .setPositiveButton(R.string.save) { _, _ ->
+                receiverPreferences.save(receiver?.id, ReceiverSettings(
+                    sizes.getOrNull(resolution.selectedItemPosition),
+                    ReceiverExposure.entries[exposure.selectedItemPosition],
+                    checks.filterValues { it.isChecked }.keys,
+                ))
+            }.show()
+        cameraDialog?.setOnDismissListener { cameraDialog = null }
+    }
+
+    private fun addCameraSelector(parent: LinearLayout, title: Int, choices: List<String>): Spinner {
+        val spinner = Spinner(this).apply {
+            id = View.generateViewId()
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_item, choices).apply {
+                setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+            }
+        }
+        parent.addView(label(getString(title), 14f).apply { labelFor = spinner.id }, spaced(8))
+        parent.addView(spinner, LinearLayout.LayoutParams(-1, -2))
+        return spinner
+    }
+
+    private fun detailsScreen() = scroll { body ->
+        val reply = lastOpticalReply
+        val report = DetailedOpticalReport(this)
+        body.addView(panel { card ->
+            card.addView(label(reply?.let(report::describe) ?: getString(R.string.details_empty), 14f).apply {
+                setTextIsSelectable(true)
+            })
+            reply?.details?.graph?.let { graph ->
+                card.addView(label(getString(R.string.details_graph), 16f, bold = true), spaced(12))
+                card.addView(TraceGraphView(this, graph), LinearLayout.LayoutParams(-1, dp(180)))
+            }
+            if (reply?.details != null) {
+                card.addView(button(R.string.details_save_csv, secondary = true) {
+                    pendingCsvReply = reply
+                    createDocument(EXPORT_CSV, "text/csv", "indigo-flash-${reply.expected.command.name.lowercase(Locale.ROOT)}.csv")
+                }, spaced(8))
+            }
+        })
+        body.addView(panel { card ->
+            card.addView(label(getString(R.string.details_camera_list), 17f, bold = true))
+            val list = label("", 13f, muted = true).apply { setTextIsSelectable(true) }
+            card.addView(list, spaced(8))
+            Thread({ val information = report.cameras(); post { list.text = information } }, "Camera diagnostics").start()
+        }, spaced(12))
+    }
 
     private fun helpScreen() = WebView(this).apply {
         setBackgroundColor(color(R.color.canvas))
@@ -284,11 +440,16 @@ class MainActivity : Activity() {
         (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
             .hideSoftInputFromWindow(host.windowToken, 0)
         host.removeAllViews()
-        val view = if (target == Screen.HELP) screenViews.getOrPut(target, ::helpScreen) else screenViews.getValue(target)
+        val view = when (target) {
+            Screen.HELP -> screenViews.getOrPut(target, ::helpScreen)
+            Screen.DETAILS -> detailsScreen()
+            else -> screenViews.getValue(target)
+        }
         host.addView(view, FrameLayout.LayoutParams(-1, -1))
         toolbar.title = when (target) {
             Screen.FLASH -> getString(R.string.app_name)
             Screen.SETTINGS -> getString(R.string.settings)
+            Screen.DETAILS -> getString(R.string.details_title)
             Screen.HELP -> getString(R.string.help)
         }
         toolbar.navigationIcon = if (target == Screen.FLASH) null else getDrawable(R.drawable.ic_back)
@@ -310,6 +471,7 @@ class MainActivity : Activity() {
     private fun navigateBack() {
         if (worker != null) stopOperation()
         else if (screen == Screen.HELP) show(previousScreen)
+        else if (screen == Screen.DETAILS) show(Screen.SETTINGS)
         else if (screen != Screen.FLASH) show(Screen.FLASH)
     }
 
@@ -350,6 +512,7 @@ class MainActivity : Activity() {
             }, request)
         } catch (_: ActivityNotFoundException) {
             if (request == EXPORT_BACKUP) backupText = null
+            if (request == EXPORT_CSV) pendingCsvReply = null
             showStatus(R.string.file_picker_unavailable)
         }
     }
@@ -369,7 +532,25 @@ class MainActivity : Activity() {
                 if (uri != null && contents != null) saveDocument(uri, contents, R.string.backup_saved)
             }
             EXPORT_LOG -> if (uri != null) saveDocument(uri, logLines.joinToString("\n", postfix = "\n"), R.string.log_saved)
+            EXPORT_CSV -> {
+                val reply = pendingCsvReply
+                pendingCsvReply = null
+                if (uri != null && reply?.details != null) exportCsv(uri, reply)
+            }
         }
+    }
+
+    private fun exportCsv(uri: Uri, reply: OpticalReply) {
+        val report = checkNotNull(reply.details)
+        Thread({
+            val result = try {
+                checkNotNull(contentResolver.openOutputStream(uri)).bufferedWriter().use { report.writeCsv(reply, it) }
+                R.string.details_csv_saved
+            } catch (_: Exception) {
+                R.string.file_save_error
+            }
+            post { Toast.makeText(this, result, Toast.LENGTH_LONG).show() }
+        }, "Camera report CSV").start()
     }
 
     private fun loadHex(uri: Uri) {
@@ -431,6 +612,7 @@ class MainActivity : Activity() {
         progressCount.text = ""
         flashStatus.setText(R.string.flash_identify)
         val timing = loadTiming()
+        val cameraId = selectedCameraId()
         val key = savedPassword()
         val startedAt = SystemClock.elapsedRealtime()
         operationStartedAt = startedAt
@@ -441,7 +623,8 @@ class MainActivity : Activity() {
             var remaining = 0L
             var bytes = 0
             var readFailures = 0
-            val exchange = CameraBootExchange(applicationContext, timing, onCommand = ::showFlashCommand, onReply = { reply ->
+            val exchange = CameraBootExchange(applicationContext, timing, cameraId, onCommand = ::showFlashCommand, onReply = { reply ->
+                retainReply(reply)
                 if (reply.failedRead) readFailures++
                 log(formatter.format(reply))
             })
@@ -486,6 +669,7 @@ class MainActivity : Activity() {
         clearLog()
         flashStatus.setText(R.string.flash_identify)
         val timing = loadTiming()
+        val cameraId = selectedCameraId()
         val key = savedPassword()
         val startedAt = SystemClock.elapsedRealtime()
         operationStartedAt = startedAt
@@ -500,7 +684,8 @@ class MainActivity : Activity() {
             val packetTimes = ArrayDeque<Long>()
             var remaining = 0L
             var total = selected.blocks.size
-            val exchange = CameraBootExchange(applicationContext, timing, onCommand = ::showFlashCommand, onReply = { reply ->
+            val exchange = CameraBootExchange(applicationContext, timing, cameraId, onCommand = ::showFlashCommand, onReply = { reply ->
+                retainReply(reply)
                 if (reply.failedRead) readFailures++
                 log(formatter.format(reply))
             })
@@ -638,6 +823,7 @@ class MainActivity : Activity() {
 
     private fun startDiagnostic(mode: Diagnostic) {
         val timing = readTiming() ?: return
+        val cameraId = selectedCameraId()
         val storedKey = if (mode == Diagnostic.INFO) "" else readPassword() ?: return
         val key = storedKey.ifEmpty { LegacyProtocol.stockFlashPassword }
         reportView.setText(when (mode) {
@@ -647,10 +833,10 @@ class MainActivity : Activity() {
         })
         launch {
             when (mode) {
-                Diagnostic.TUNE -> runAutotune(timing, key)
-                Diagnostic.TEST -> formatter.linkReport(timing.duration, testUnlock(timing, key))
+                Diagnostic.TUNE -> runAutotune(timing, key, cameraId)
+                Diagnostic.TEST -> formatter.linkReport(timing.duration, testUnlock(timing, key, cameraId))
                 Diagnostic.INFO -> {
-                    val link = GekkoFlashLink(CameraBootExchange(applicationContext, timing))
+                    val link = GekkoFlashLink(CameraBootExchange(applicationContext, timing, cameraId, onReply = ::retainReply))
                     val info = try {
                         link.deviceInfo()
                     } catch (_: NoBootReply) {
@@ -662,9 +848,9 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun runAutotune(timing: TransmissionSettings, key: String): String {
+    private fun runAutotune(timing: TransmissionSettings, key: String, cameraId: String?): String {
         val delay = try {
-            FlashCalibration.averageNanos(CameraBootExchange(applicationContext, timing).measureExposureDelays())
+            FlashCalibration.averageNanos(CameraBootExchange(applicationContext, timing, cameraId).measureExposureDelays())
         } catch (_: NoBootReply) {
             null
         }
@@ -684,14 +870,17 @@ class MainActivity : Activity() {
             }
         }
         applied.await()
-        val reply = testUnlock(tuned.copy(preparation = 350_000_000), key)
+        val reply = testUnlock(tuned.copy(preparation = 350_000_000), key, cameraId)
         return formatter.linkReport(tuned.duration, reply, autotune = true, meanExposure = delay)
     }
 
-    private fun testUnlock(timing: TransmissionSettings, key: String): OpticalReply? {
+    private fun testUnlock(timing: TransmissionSettings, key: String, cameraId: String?): OpticalReply? {
         val expected = GekkoBootReply(GekkoBootCommand.FLASH_UNLOCK)
         var report: OpticalReply? = null
-        val probe = CameraBootExchange(applicationContext, timing, onReply = { report = it })
+        val probe = CameraBootExchange(applicationContext, timing, cameraId, onReply = {
+            report = it
+            retainReply(it)
+        })
         try {
             probe.exchange(expected.request(password = key), expected)
         } catch (_: NoBootReply) {
@@ -699,6 +888,8 @@ class MainActivity : Activity() {
         }
         return report
     }
+
+    private fun retainReply(reply: OpticalReply) { lastOpticalReply = reply }
 
     private fun requestCamera(action: () -> Unit) {
         if (worker != null || permissionAction != null || transportBusy.get()) return
@@ -720,6 +911,7 @@ class MainActivity : Activity() {
 
     private fun launch(onSuccess: (() -> Unit)? = null, action: () -> String) {
         if (!transportBusy.compareAndSet(false, true)) return
+        lastOpticalReply = null
         val origin = screen
         worker = Thread({
             var failed = false
@@ -784,7 +976,8 @@ class MainActivity : Activity() {
             pending -> R.string.resume_flash
             else -> R.string.start_flash
         })
-        listOf(duration, correction, preparation, password, save, tune, test, info).forEach { it.isEnabled = !busy }
+        listOf(duration, correction, preparation, password, cameraChoice, cameraOptions, detailsButton, save, tune, test, info)
+            .forEach { it.isEnabled = !busy }
         stopTest.visibility = if (busy) View.VISIBLE else View.GONE
     }
 
@@ -884,6 +1077,7 @@ class MainActivity : Activity() {
     override fun onStop() {
         started = false
         worker?.interrupt()
+        cameraDialog?.dismiss()
         retryDialog?.dismiss()
         timeEstimate.removeCallbacks(updateCountdown)
         super.onStop()
@@ -899,7 +1093,11 @@ class MainActivity : Activity() {
     }
 
     private fun showStatus(message: Int) {
-        if (screen == Screen.SETTINGS) reportView.setText(message) else flashStatus.setText(message)
+        when (screen) {
+            Screen.SETTINGS -> reportView.setText(message)
+            Screen.DETAILS -> Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            else -> flashStatus.setText(message)
+        }
     }
 
     private fun failureDescription(error: Exception): String = when (error) {
@@ -974,10 +1172,12 @@ class MainActivity : Activity() {
     }
 
     private companion object {
+        const val RECEIVER_CAMERA_ID = "receiverCameraId"
         const val PICK_HEX = 1
         const val EXPORT_BACKUP = 2
         const val EXPORT_LOG = 3
         const val CAMERA_PERMISSION = 4
+        const val EXPORT_CSV = 5
         val transportBusy = AtomicBoolean()
     }
 }

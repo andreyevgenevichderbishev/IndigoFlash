@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Indigo Flash Help</title>
+  <title>Indigo Flash Ext Help</title>
   <link rel="stylesheet" href="manual.css">
 </head>
 <body>
   <main>
-    <h1>Indigo Flash Help</h1>
+    <h1>Indigo Flash Ext Help</h1>
     <nav id="contents" aria-labelledby="contents-title">
       <h2 id="contents-title">Contents</h2>
       <ol>
@@ -28,13 +28,15 @@
         <li>Loosen the flashlight’s tailcap to disconnect power.</li>
         <li>Hold the button while tightening the tailcap. Keep holding until the button glows dim green.</li>
         <li>Aim the flashlight at the phone’s flash and camera.</li>
-        <li>Give Indigo Flash camera access.</li>
+        <li>Give Indigo Flash Ext camera access.</li>
       </ol>
       <a class="back" href="#contents">Back to contents</a>
     </section>
 
     <section id="diagnostics">
       <h2>Link test and auto-tune</h2>
+      <p>Camera settings lets you choose the YUV resolution, exposure, and processing. In the Link report section, tap Detailed report to see the last optical reply, decoder results, a brightness plot, and camera capabilities. You can export brightness samples and capture settings to CSV.</p>
+      <p>Use the button next to Connection settings to select the camera that reads the flashlight’s reply. The choice is saved immediately and used for reading and writing Flash and for connection tests. Auto selects a rear camera.</p>
       <p>Test link sends an unlock command using the bit duration in Settings. The report shows the delay to first exposure, bit duration, tone curve, whether a reply arrived, and the unlock result.</p>
       <p>Auto-tune takes five readings. For each reading, the phone flashes once and opens the camera. The report shows the average delay to first exposure. The app fills in the calculated bit duration and uses one unlock command to test it. Tap Save to use this timing when writing.</p>
       <p>If comparable camera timestamps are unavailable, set the bit duration manually and run the connection test. If the camera does not provide exposure or row readout data, the app reports that it cannot read the optical reply on that camera.</p>

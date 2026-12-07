@@ -1,5 +1,44 @@
 <resources>
-    <string name="app_name" translatable="false">Indigo Flash Lite</string>
+    <string name="camera_options">Camera settings</string>
+    <string name="camera_resolution">YUV resolution</string>
+    <string name="camera_exposure">Exposure</string>
+    <string name="camera_exposure_short">0.5 ms</string>
+    <string name="camera_exposure_long">1/30 s</string>
+    <string name="camera_exposure_auto">Auto exposure</string>
+    <string name="camera_boost" formatted="false">100% digital gain</string>
+    <string name="camera_daylight">White balance · daylight</string>
+    <string name="camera_linear">Linear tone curve</string>
+    <string name="camera_noise_off">Turn off noise reduction</string>
+    <string name="camera_option_unavailable">%1$s · unavailable</string>
+    <string name="details_title">Detailed report</string>
+    <string name="details_empty">Run a connection test or read the flashlight to capture an optical reply.</string>
+    <string name="details_graph">Luma Y over time</string>
+    <string name="details_seconds">%.2f s</string>
+    <string name="details_save_csv">Save CSV</string>
+    <string name="details_csv_saved">CSV saved.</string>
+    <string name="details_camera_list">Camera capabilities</string>
+    <string name="details_camera_capabilities">Modes and limits advertised by the Camera2 driver.</string>
+    <string name="details_camera_specs">Flash %1$s · physical IDs %2$s · clock %3$s</string>
+    <string name="details_camera_ranges">Exposure %1$s ms · ISO %2$s · FPS ranges %3$s</string>
+    <string name="details_command">Command %1$s · bit %2$s ms</string>
+    <string name="details_result">Packet %1$s · %2$s</string>
+    <string name="details_confirmed">verified</string>
+    <string name="details_unconfirmed">unconfirmed</string>
+    <string name="details_conflict">Ambiguous reply</string>
+    <string name="details_inferred">The first byte was inferred from the packet format.</string>
+    <string name="details_not_run">Decoding was not run</string>
+    <string name="details_decoder_header">Header</string>
+    <string name="details_decoder_tail">Tail</string>
+    <string name="details_decoder_center">Center voting</string>
+    <string name="details_decoder_phase">Phase sweep</string>
+    <string name="details_signal">Contrast %1$.1f · transitions %2$d</string>
+    <string name="details_camera_used">Camera %1$s · physical ID %2$s · YUV %3$s</string>
+    <string name="details_exposure">Exposure %1$s → %2$s ms · ISO %3$s · row readout %4$s ms</string>
+    <string name="details_frames">Frames %1$d · matched %2$d · FPS %3$s · samples %4$d</string>
+    <string name="details_delays">After TX, ms · opened %1$s · session ready %2$s · first image %3$s · first exposure %4$s</string>
+    <string name="details_processing_requested">Requested processing · %1$s</string>
+    <string name="details_processing_values">Camera2 actual · boost %1$s · AWB %2$s · tonemap %3$s · noise reduction %4$s</string>
+    <string name="app_name" translatable="false">Indigo Flash Ext</string>
     <string name="file_picker_unavailable">The system file picker is unavailable.</string>
     <string name="settings">Settings</string>
     <string name="help">Help</string>
@@ -60,6 +99,14 @@
     <string name="camera_denied">Allow camera access to read flashlight replies.</string>
     <string name="flash_camera_timeout">No valid optical reply</string>
     <string name="flash_camera_unavailable">Camera unavailable for reading the flashlight</string>
+    <string name="flash_selected_camera_unavailable">The selected camera is unavailable. Choose another camera or Auto.</string>
+    <string name="receiver_camera_title">Receiver camera</string>
+    <string name="receiver_camera_auto">Auto</string>
+    <string name="receiver_camera_auto_button">Camera · Auto</string>
+    <string name="receiver_camera_id">Camera %1$s</string>
+    <string name="receiver_camera_rear">Rear camera %1$s</string>
+    <string name="receiver_camera_front">Front camera %1$s</string>
+    <string name="receiver_camera_external">External camera %1$s</string>
     <string name="flash_camera_sensor_metadata">The camera does not provide the exposure and row readout data needed to receive optical replies.</string>
     <string name="flash_camera_clock">The camera does not provide comparable timestamps. Set the bit duration manually.</string>
     <string name="flash_camera_capture_limit">The optical capture limit was exceeded. Use a shorter bit duration.</string>

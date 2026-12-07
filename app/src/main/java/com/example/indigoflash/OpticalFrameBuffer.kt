@@ -40,12 +40,20 @@ internal class OpticalFrameBuffer {
     }
 
     fun decode(bitNanos: Long, expected: GekkoBootReply): RollingShutterReplyDecoder.Outcome {
+        return checkNotNull(read(bitNanos, expected, true).outcome)
+    }
+
+    data class Reading(val samples: OpticalSamples, val outcome: RollingShutterReplyDecoder.Outcome?)
+
+    fun read(bitNanos: Long, expected: GekkoBootReply, decode: Boolean): Reading {
         val samples = try {
             pack(bitNanos, expected.lengths.max() == 3)
         } finally {
             clear()
         }
-        return RollingShutterReplyDecoder.analyzeCapture(samples.raw, samples.normalized(), bitNanos, expected)
+        val outcome = if (decode) RollingShutterReplyDecoder.analyzeCapture(samples.raw, samples.normalized(), bitNanos, expected)
+            else null
+        return Reading(samples.raw, outcome)
     }
 
     fun clear() {

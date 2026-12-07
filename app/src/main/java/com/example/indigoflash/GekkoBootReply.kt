@@ -26,10 +26,12 @@ internal data class GekkoBootReply(val command: GekkoBootCommand, val address: I
             GekkoBootCommand.FLASH_UNLOCK -> bytes[1] == 0x55 || bytes[1] == 0
             GekkoBootCommand.FLASH_WRITE -> bytes[1] == count || bytes[1] == 0
             GekkoBootCommand.FLASH_READ -> if (bytes.size == 3) bytes[1] == 0
-                else bytes[1] == (address and 255) && bytes[2] == (address ushr 8)
+                else matchesReadAddress(bytes[1], bytes[2])
             GekkoBootCommand.BOOT_INFO, GekkoBootCommand.MCU_INFO -> true
         }
     }
+
+    fun matchesReadAddress(low: Int, high: Int) = low == (address and 255) && high == (address ushr 8)
 }
 
 internal data class FlashGeometry(
