@@ -21,6 +21,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
+import android.util.Range
 import android.util.Size
 import android.view.Surface
 import kotlin.math.abs
@@ -70,7 +71,7 @@ internal class FlashCalibrationCamera(
     fun start() {
         handler.post {
             try {
-                val (id, selected) = camera()
+                val (id, selected) = selectCamera(manager)
                 characteristics = selected
                 if (expected == null && !hasComparableClock(selected)) {
                     throw FlashStateFailure(R.string.flash_camera_clock)
@@ -94,30 +95,6 @@ internal class FlashCalibrationCamera(
             close()
         }
     }
-
-    private fun camera(): Pair<String, CameraCharacteristics> {
-        val backCameras = manager.cameraIdList.map { it to manager.getCameraCharacteristics(it) }.filter { (_, camera) ->
-            camera.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK &&
-                camera.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-                    ?.getOutputSizes(ImageFormat.YUV_420_888)?.isNotEmpty() == true
-        }
-        if (backCameras.isEmpty()) throw FlashStateFailure(R.string.flash_camera_unavailable)
-        return backCameras.filter { (_, camera) ->
-            camera.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) != null
-        }.maxByOrNull { (_, camera) ->
-            val available = camera.availableCaptureResultKeys.orEmpty()
-            val reportsRows = CaptureResult.SENSOR_EXPOSURE_TIME in available &&
-                CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW in available
-            // A camera may deliver optional fields even if it omits them from its advertised keys.
-            (if (camera.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true) 2 else 0) +
-                (if (reportsRows) 4 else 0) +
-                (if (hasComparableClock(camera)) 1 else 0)
-        } ?: throw FlashStateFailure(R.string.flash_camera_sensor_metadata)
-    }
-
-    private fun hasComparableClock(camera: CameraCharacteristics): Boolean =
-        camera.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
-            CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
 
     private fun cameraError(error: Exception): Exception = if (error is LocalizedFailure) error else
         NoBootReply(error.localizedMessage ?: context.getString(R.string.flash_camera_unavailable))
@@ -173,11 +150,7 @@ internal class FlashCalibrationCamera(
                     ?.contains(CaptureRequest.SCALER_ROTATE_AND_CROP_NONE) == true) {
                 set(CaptureRequest.SCALER_ROTATE_AND_CROP, CaptureRequest.SCALER_ROTATE_AND_CROP_NONE)
             }
-            val exposures = characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-            val iso = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-            if (exposures != null && iso != null &&
-                characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
-                    ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true) {
+            manualExposure(characteristics)?.let { (exposures, iso) ->
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
                 set(CaptureRequest.SENSOR_FRAME_DURATION, 33_333_333L)
                 set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposures.clamp(500_000L))
@@ -408,5 +381,43 @@ internal class FlashCalibrationCamera(
             return
         }
         callback(Capture(exposureDelay, toneMap, frames), null)
+    }
+
+    companion object {
+        fun supportsManualReception(manager: CameraManager): Boolean = runCatching {
+            manualExposure(selectCamera(manager).second) != null
+        }.getOrDefault(false)
+
+        private fun manualExposure(camera: CameraCharacteristics): Pair<Range<Long>, Range<Int>>? {
+            if (camera.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                    ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) != true) return null
+            val exposures = camera.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE) ?: return null
+            val iso = camera.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) ?: return null
+            return exposures to iso
+        }
+
+        private fun selectCamera(manager: CameraManager): Pair<String, CameraCharacteristics> {
+            val backCameras = manager.cameraIdList.map { it to manager.getCameraCharacteristics(it) }.filter { (_, camera) ->
+                camera.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK &&
+                    camera.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                        ?.getOutputSizes(ImageFormat.YUV_420_888)?.isNotEmpty() == true
+            }
+            if (backCameras.isEmpty()) throw FlashStateFailure(R.string.flash_camera_unavailable)
+            return backCameras.filter { (_, camera) ->
+                camera.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) != null
+            }.maxByOrNull { (_, camera) ->
+                val available = camera.availableCaptureResultKeys.orEmpty()
+                val reportsRows = CaptureResult.SENSOR_EXPOSURE_TIME in available &&
+                    CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW in available
+                // A camera may deliver optional fields even if it omits them from its advertised keys.
+                (if (camera.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true) 2 else 0) +
+                    (if (reportsRows) 4 else 0) +
+                    (if (hasComparableClock(camera)) 1 else 0)
+            } ?: throw FlashStateFailure(R.string.flash_camera_sensor_metadata)
+        }
+
+        private fun hasComparableClock(camera: CameraCharacteristics): Boolean =
+            camera.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+                CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
     }
 }

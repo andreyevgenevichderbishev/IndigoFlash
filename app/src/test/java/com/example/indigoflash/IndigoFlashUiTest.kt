@@ -8,9 +8,16 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.content.res.Resources
+import android.graphics.ImageFormat
+import android.graphics.Rect
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureResult
 import android.net.Uri
 import android.os.Looper
 import android.os.LocaleList
+import android.util.Range
+import android.util.Size
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebView
@@ -30,7 +37,10 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowCameraCharacteristics
 import org.robolectric.shadows.ShadowDialog
+import org.robolectric.shadows.StreamConfigurationMapBuilder
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "ru")
@@ -122,6 +132,38 @@ class IndigoFlashUiTest {
         assertTrue(connection.substringBefore("<ol>").contains("включи авиарежим, заверши все процессы"))
         views(toolbar).single { it.contentDescription == activity.getString(R.string.back) }.performClick()
         assertTrue(shown("Тест связи").isShown)
+        controller.pause().stop().destroy()
+    }
+
+    @Test fun warnsAtStartupWhenReceiverLacksManualExposure() {
+        val manager = RuntimeEnvironment.getApplication().getSystemService(CameraManager::class.java)
+        val camera = ShadowCameraCharacteristics.newCameraCharacteristics()
+        val metadata = shadowOf(camera)
+        metadata.set(CameraCharacteristics.LENS_FACING, CameraCharacteristics.LENS_FACING_BACK)
+        metadata.set(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE, Rect(0, 0, 640, 480))
+        metadata.set(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP,
+            StreamConfigurationMapBuilder.newBuilder().addOutputSize(ImageFormat.YUV_420_888, Size(640, 480)).build())
+        metadata.set(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES,
+            intArrayOf(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR))
+        metadata.set(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE, Range(100_000L, 33_333_333L))
+        ReflectionHelpers.setField(camera, "mAvailableResultKeys", emptyList<CaptureResult.Key<*>>())
+        shadowOf(manager).addCamera("0", camera)
+        assertFalse(FlashCalibrationCamera.supportsManualReception(manager))
+
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val warning = controller.get().findViewById<ViewGroup>(android.R.id.content)
+            .findViewWithTag<View>("manual_exposure_warning")
+        for (attempt in 0 until 150) {
+            shadowOf(Looper.getMainLooper()).idle()
+            if (warning.isShown) break
+            Thread.sleep(10)
+        }
+        assertTrue(warning.isShown)
+        assertEquals("Ручной выбор экспозиции для камер недоступен. Чтение ответа фонаря невозможно.",
+            views(warning).filterIsInstance<TextView>().single().text.toString())
+
+        metadata.set(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE, Range(100, 800))
+        assertTrue(FlashCalibrationCamera.supportsManualReception(manager))
         controller.pause().stop().destroy()
     }
 

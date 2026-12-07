@@ -60,6 +60,7 @@
     <string name="camera_denied">Allow camera access to read flashlight replies.</string>
     <string name="flash_camera_timeout">No valid optical reply</string>
     <string name="flash_camera_unavailable">Camera unavailable for reading the flashlight</string>
+    <string name="flash_camera_manual_exposure_unavailable">Manual exposure control is unavailable for the cameras. The flashlight reply cannot be read.</string>
     <string name="flash_camera_sensor_metadata">The camera does not provide the exposure and row readout data needed to receive optical replies.</string>
     <string name="flash_camera_clock">The camera does not provide comparable timestamps. Set the bit duration manually.</string>
     <string name="flash_camera_capture_limit">The optical capture limit was exceeded. Use a shorter bit duration.</string>

@@ -59,6 +59,7 @@
     <string name="camera_denied">Разреши доступ к камере для чтения ответов фонаря.</string>
     <string name="flash_camera_timeout">Не удалось прочитать ответ фонаря</string>
     <string name="flash_camera_unavailable">Камера для чтения ответа фонаря недоступна</string>
+    <string name="flash_camera_manual_exposure_unavailable">Ручной выбор экспозиции для камер недоступен. Чтение ответа фонаря невозможно.</string>
     <string name="flash_camera_sensor_metadata">Камера не передаёт данные экспозиции и считывания строк, необходимые для приёма оптического ответа.</string>
     <string name="flash_camera_clock">Камера не даёт сопоставимых меток времени. Автоподбор недоступен, длительность бита можно задать вручную.</string>
     <string name="flash_camera_capture_limit">Превышен объём данных оптического ответа. Уменьши длительность бита.</string>

@@ -14,6 +14,7 @@ import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraAccessException
+import android.hardware.camera2.CameraManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -111,6 +112,7 @@ class MainActivity : Activity() {
     private lateinit var info: Button
     private lateinit var stopTest: Button
     private lateinit var reportView: TextView
+    private lateinit var manualExposureWarning: View
 
     override fun attachBaseContext(newBase: Context) = super.attachBaseContext(newBase.indigoLocalized())
 
@@ -149,6 +151,15 @@ class MainActivity : Activity() {
         savedInstanceState?.getString("hexUri")?.let {
             if (!pending || savedInstanceState.getBoolean("recoveryFile")) loadHex(Uri.parse(it))
         }
+        checkManualExposure()
+    }
+
+    private fun checkManualExposure() {
+        val manager = getSystemService(CameraManager::class.java)
+        Thread({
+            val supported = manager != null && FlashCalibrationCamera.supportsManualReception(manager)
+            post { manualExposureWarning.visibility = if (supported) View.GONE else View.VISIBLE }
+        }, "Lite camera capabilities").start()
     }
 
     private fun flashScreen() = column().apply {
@@ -157,6 +168,14 @@ class MainActivity : Activity() {
     }
 
     private fun flashContent() = scroll { body ->
+        manualExposureWarning = panel { card ->
+            card.addView(label(getString(R.string.flash_camera_manual_exposure_unavailable), 14f, bold = true))
+        }.apply {
+            tag = "manual_exposure_warning"
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            visibility = View.GONE
+        }
+        body.addView(manualExposureWarning, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) })
         body.addView(panel { card ->
             card.addView(label(getString(R.string.firmware_file), 18f, bold = true))
             selectedFile = label(getString(R.string.no_file), 17f, bold = true).apply {
