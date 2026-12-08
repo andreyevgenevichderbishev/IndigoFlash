@@ -12,13 +12,12 @@ internal fun manualPackets(
     }
 } else eepromPackets(blocks, buffer = geometry.pageSize)
 
-/** Transfer without read-back: after each command the user decides whether to repeat it or go on. */
+/** Transfer without camera or read-back: after each command the user watches the flashlight and repeats or goes on. */
 internal class ManualTransfer(
     private val optical: BootExchange,
     private val area: MemoryArea,
     private val password: String,
     private val onStep: (Step) -> Unit = {},
-    private val onNoReply: (Step, Exception) -> Unit = { _, _ -> },
     /** Blocks until the user answers: true goes on, false repeats the same transmission. */
     private val confirm: (Step) -> Boolean,
 ) {
@@ -40,17 +39,22 @@ internal class ManualTransfer(
         do {
             if (Thread.currentThread().isInterrupted) throw InterruptedException()
             onStep(step)
-            try {
-                transmit()
-            } catch (error: InterruptedException) {
-                throw error
-            } catch (error: TorchHardware.Unavailable) {
-                throw error
-            } catch (error: Exception) {
-                // The camera only helps the user judge the reply; a missing reply is not a failure here.
-                onNoReply(step, error)
-            }
+            transmit()
             if (Thread.currentThread().isInterrupted) throw InterruptedException()
         } while (!confirm(step))
+    }
+}
+
+/** Sends commands with the torch only; manual mode never opens the camera, so there is no reply to return. */
+internal class TorchOnlyExchange(context: android.content.Context, private val settings: TransmissionSettings) : BootExchange {
+    private val torch = TorchHardware(context.applicationContext)
+    private var first = true
+
+    override fun exchange(request: String, reply: GekkoBootReply): List<Int> {
+        require(settings.duration in FlashCalibration.supportedDuration) { "Flash timing must be 1–200 ms" }
+        val wait = if (first) settings.preparation else FlashTiming.betweenPacketsNanos
+        first = false
+        torch.transmit(FlashCalibration.pulses(request, settings), System.nanoTime() + wait)
+        return emptyList()
     }
 }

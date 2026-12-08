@@ -263,9 +263,9 @@ class MainActivity : Activity() {
             card.addView(controls.backup, spaced(4))
             controls.write = button(R.string.start_flash) {
                 if (worker != null) stopOperation()
-                else requestCamera {
-                    if (manualMode) startManual() else if (memory == MemoryArea.FLASH) startFlash() else startEeprom(write = true)
-                }
+                else if (manualMode) {
+                    if (permissionAction == null && !transportBusy.get()) startManual()
+                } else requestCamera { if (memory == MemoryArea.FLASH) startFlash() else startEeprom(write = true) }
             }
             card.addView(controls.write, spaced(6))
             controls.compare = button(if (memory == MemoryArea.FLASH) R.string.compare_flash else R.string.compare_eeprom,
@@ -700,22 +700,20 @@ class MainActivity : Activity() {
         val timing = loadTiming()
         val key = savedPassword(memory)
         launch {
-            var replied = false
             var bytes = 0
-            val exchange = CameraBootExchange(applicationContext, timing, onCommand = ::showFlashCommand, onReply = { reply ->
-                replied = true
-                log(formatter.format(reply))
-            })
-            ManualTransfer(exchange, memory, key,
+            ManualTransfer(TorchOnlyExchange(applicationContext, timing), memory, key,
                 onStep = { step ->
-                    replied = false
-                    if (step is ManualTransfer.Step.Write) post {
-                        if (isFlash) pageMap.begin(step.index)
-                        flashStatus.text = getString(R.string.manual_sending, step.index + 1, step.total,
+                    val text = when (step) {
+                        ManualTransfer.Step.Unlock -> getString(if (isFlash) R.string.flash_identify else R.string.eeprom_identify)
+                        is ManualTransfer.Step.Write -> getString(R.string.manual_sending, step.index + 1, step.total,
                             step.packet.data.size, flashAddress(step.packet.address))
                     }
+                    post {
+                        if (isFlash && step is ManualTransfer.Step.Write) pageMap.begin(step.index)
+                        flashStatus.text = text
+                        appendLog(text)
+                    }
                 },
-                onNoReply = { _, error -> if (!replied) log(failureDescription(error)) },
                 confirm = { step ->
                     val next = awaitManualDecision(step)
                     if (next && step is ManualTransfer.Step.Write) {

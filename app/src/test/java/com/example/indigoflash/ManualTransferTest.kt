@@ -22,20 +22,19 @@ class ManualTransferTest {
         val optical = object : BootExchange {
             override fun exchange(request: String, reply: GekkoBootReply): List<Int> {
                 sent += reply
-                if (reply.command == GekkoBootCommand.FLASH_WRITE && sent.size == 2) throw NoBootReply("timeout")
                 return emptyList()
             }
         }
         val answers = ArrayDeque(listOf(true, false, true, true))
-        val missed = mutableListOf<ManualTransfer.Step>()
+        val steps = mutableListOf<ManualTransfer.Step>()
         val pages = listOf(FlashBlock(0x300, ByteArray(2)), FlashBlock(0x340, ByteArray(64)))
-        ManualTransfer(optical, MemoryArea.FLASH, "key", onNoReply = { step, _ -> missed += step }) { answers.removeFirst() }
+        ManualTransfer(optical, MemoryArea.FLASH, "key", onStep = { steps += it }) { answers.removeFirst() }
             .run(pages)
         assertEquals(listOf(GekkoBootCommand.FLASH_UNLOCK, GekkoBootCommand.FLASH_WRITE, GekkoBootCommand.FLASH_WRITE,
             GekkoBootCommand.FLASH_WRITE), sent.map { it.command })
         assertEquals(listOf(0, 0x300, 0x300, 0x340), sent.map { it.address })
-        assertEquals(1, missed.size)
-        assertArrayEquals(pages[0].data, (missed.single() as ManualTransfer.Step.Write).packet.data)
+        assertEquals(ManualTransfer.Step.Unlock, steps.first())
+        assertArrayEquals(pages[0].data, (steps[2] as ManualTransfer.Step.Write).packet.data)
         assertEquals(0, answers.size)
     }
 
