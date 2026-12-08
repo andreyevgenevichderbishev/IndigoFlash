@@ -166,4 +166,17 @@
     <string name="flash_invalid_journal">Не удалось прочитать данные о прерванной записи.</string>
     <string name="flash_command_reply">Нет корректного ответа на команду 0x%1$s.</string>
     <string name="operation_unknown">Произошла непредвиденная ошибка.</string>
+    <string name="manual_confirm">Ручное подтверждение (Небезопасно. Не рекомендуется)</string>
+    <string name="manual_repeat">Повторить</string>
+    <string name="manual_next">Дальше</string>
+    <string name="manual_file_pages">Страниц %1$d · %2$d байт · по одной странице за передачу</string>
+    <string name="manual_file_packets">Пакетов %1$d · %2$d байт · по одному пакету за передачу</string>
+    <string name="manual_page_zero">В ручном режиме нельзя записывать страницу 0 с вектором сброса.</string>
+    <string name="manual_unlock_sent">Код разблокировки отправлен. Проверь ответ и нажми «Дальше» или «Повторить».</string>
+    <string name="manual_sending">Передача %1$d из %2$d · %3$d байт с адреса %4$s…</string>
+    <string name="manual_packet_sent">Передача %1$d из %2$d завершена. Проверь ответ и нажми «Дальше» или «Повторить».</string>
+    <string name="manual_progress_pages">Отправлено %1$d из %2$d страниц</string>
+    <string name="manual_progress_packets">Отправлено %1$d из %2$d пакетов</string>
+    <string name="manual_done">Передача завершена. Запись не проверялась.</string>
+    <string name="manual_summary">Передач %1$d · Отправлено %2$d байт</string>
 </resources>

@@ -34,6 +34,7 @@ import android.view.inputmethod.InputMethodManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -97,6 +98,8 @@ class MainActivity : Activity() {
     private var backupDialog: AlertDialog? = null
     private var retryDialog: AlertDialog? = null
     private var pendingBackup: Map<String, String>? = null
+    private var manualMode = false
+    private var manualDecision: ((Boolean) -> Unit)? = null
     private var started = false
     private var backRegistered = false
     private val backCallback by lazy { OnBackInvokedCallback(::navigateBack) }
@@ -134,6 +137,7 @@ class MainActivity : Activity() {
     private lateinit var info: Button
     private lateinit var stopTest: Button
     private lateinit var reportView: TextView
+    private lateinit var manualConfirm: CheckBox
     private lateinit var manualExposureWarning: View
 
     override fun attachBaseContext(newBase: Context) = super.attachBaseContext(newBase.indigoLocalized())
@@ -162,6 +166,7 @@ class MainActivity : Activity() {
         host = FrameLayout(this)
         root.addView(host, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
+        manualMode = prefs.getBoolean("manualConfirm", false)
         screenViews[Screen.FLASH] = flashScreen()
         screenViews[Screen.SETTINGS] = settingsScreen()
         show(if (savedInstanceState?.containsKey("memoryBackup") == true) Screen.SETTINGS else Screen.FLASH)
@@ -258,7 +263,9 @@ class MainActivity : Activity() {
             card.addView(controls.backup, spaced(4))
             controls.write = button(R.string.start_flash) {
                 if (worker != null) stopOperation()
-                else requestCamera { if (memory == MemoryArea.FLASH) startFlash() else startEeprom(write = true) }
+                else requestCamera {
+                    if (manualMode) startManual() else if (memory == MemoryArea.FLASH) startFlash() else startEeprom(write = true)
+                }
             }
             card.addView(controls.write, spaced(6))
             controls.compare = button(if (memory == MemoryArea.FLASH) R.string.compare_flash else R.string.compare_eeprom,
@@ -268,10 +275,13 @@ class MainActivity : Activity() {
         body.addView(panel { card ->
             card.addView(label(getString(R.string.log_title), 18f, bold = true), LinearLayout.LayoutParams(-1, -2))
             val actions = LinearLayout(this@MainActivity)
-            controls.copyLog = button(R.string.log_copy, secondary = true, ::copyLog).apply { isEnabled = false }
+            controls.copyLog = button(R.string.log_copy, secondary = true) {
+                if (manualMode) manualDecision?.invoke(false) else copyLog()
+            }.apply { isEnabled = false }
             actions.addView(controls.copyLog, LinearLayout.LayoutParams(0, -2, 1f))
             controls.exportLog = button(R.string.log_save, secondary = true) {
-                createDocument(if (memory == MemoryArea.FLASH) EXPORT_LOG else EXPORT_EEPROM_LOG,
+                if (manualMode) manualDecision?.invoke(true)
+                else createDocument(if (memory == MemoryArea.FLASH) EXPORT_LOG else EXPORT_EEPROM_LOG,
                     "text/plain", memory.logName.substringBeforeLast('.') + ".txt")
             }
                 .apply { isEnabled = false }
@@ -359,6 +369,17 @@ class MainActivity : Activity() {
             card.addView(reportView, spaced(8))
         }, spaced(14))
         body.addView(panel { card ->
+            manualConfirm = CheckBox(this@MainActivity).apply {
+                setText(R.string.manual_confirm)
+                setTextColor(color(R.color.ink))
+                textSize = 15f
+                tag = "manual_confirm"
+                isChecked = manualMode
+                setOnCheckedChangeListener { _, checked -> setManualMode(checked) }
+            }
+            card.addView(manualConfirm)
+        }, spaced(14))
+        body.addView(panel { card ->
             password = input(card, R.string.flash_password, secret = true)
             password.setText(prefs.getString("flashPassword", "").orEmpty())
             eepromPassword = input(card, R.string.eeprom_password, secret = true)
@@ -375,6 +396,14 @@ class MainActivity : Activity() {
             updateBackupButton()
         }, spaced(14))
     }.apply { isFocusableInTouchMode = true }
+
+    private fun setManualMode(enabled: Boolean) {
+        if (enabled == manualMode) return
+        manualMode = enabled
+        prefs.edit().putBoolean("manualConfirm", enabled).apply()
+        for ((memory, panel) in panes) panel.selection?.let { describeFile(it, memory) }
+        refreshControls()
+    }
 
     private fun updateBackupButton() {
         fullBackup.visibility = if (password.text.isNotEmpty() && eepromPassword.text.isNotEmpty()) View.VISIBLE else View.GONE
@@ -536,7 +565,7 @@ class MainActivity : Activity() {
         val panel = panes.getValue(memory)
         if (worker != null || panel.readingFile) return
         val isFlash = memory == MemoryArea.FLASH
-        val recoveryFile = isFlash && pending
+        val recoveryFile = isFlash && pending && !manualMode
         panel.readingFile = true
         panel.selection = null
         if (isFlash) {
@@ -648,6 +677,94 @@ class MainActivity : Activity() {
             }
             getString(R.string.flash_done)
         }
+    }
+
+    private fun startManual() {
+        val memory = area
+        val selected = pane.selection ?: return
+        val isFlash = memory == MemoryArea.FLASH
+        val packets = try {
+            manualPackets(selected.blocks, memory)
+        } catch (error: InvalidFlashData) {
+            flashStatus.text = getString(R.string.operation_failed, getString(error.messageId, *error.messageArgs))
+            return
+        }
+        val countLabel = if (isFlash) R.string.manual_progress_pages else R.string.manual_progress_packets
+        clearLog()
+        operationStartedAt = null
+        deadlineMillis = 0L
+        timeEstimate.text = ""
+        if (isFlash) previewPageMap(packets)
+        setProgress(0, packets.size, countLabel)
+        flashStatus.setText(if (isFlash) R.string.flash_identify else R.string.eeprom_identify)
+        val timing = loadTiming()
+        val key = savedPassword(memory)
+        launch {
+            var replied = false
+            var bytes = 0
+            val exchange = CameraBootExchange(applicationContext, timing, onCommand = ::showFlashCommand, onReply = { reply ->
+                replied = true
+                log(formatter.format(reply))
+            })
+            ManualTransfer(exchange, memory, key,
+                onStep = { step ->
+                    replied = false
+                    if (step is ManualTransfer.Step.Write) post {
+                        if (isFlash) pageMap.begin(step.index)
+                        flashStatus.text = getString(R.string.manual_sending, step.index + 1, step.total,
+                            step.packet.data.size, flashAddress(step.packet.address))
+                    }
+                },
+                onNoReply = { _, error -> if (!replied) log(failureDescription(error)) },
+                confirm = { step ->
+                    val next = awaitManualDecision(step)
+                    if (next && step is ManualTransfer.Step.Write) {
+                        bytes += step.packet.data.size
+                        post {
+                            if (isFlash) pageMap.finish(step.index)
+                            setProgress(step.index + 1, step.total, countLabel)
+                        }
+                    }
+                    next
+                },
+            ).run(packets)
+            val summary = getString(R.string.manual_summary, packets.size, bytes)
+            post {
+                appendLog(getString(R.string.manual_done))
+                appendLog(summary)
+                timeEstimate.text = summary
+            }
+            getString(R.string.manual_done)
+        }
+    }
+
+    /** Waits on the worker thread until the user presses Repeat (false) or Next (true) under the reply log. */
+    private fun awaitManualDecision(step: ManualTransfer.Step): Boolean {
+        val decided = CountDownLatch(1)
+        val next = AtomicBoolean(false)
+        val abandoned = AtomicBoolean(false)
+        runOnUiThread {
+            if (isFinishing || isDestroyed || !started) {
+                abandoned.set(true)
+                decided.countDown()
+            } else {
+                if (area == MemoryArea.FLASH) pageMap.pause()
+                flashStatus.text = when (step) {
+                    ManualTransfer.Step.Unlock -> getString(R.string.manual_unlock_sent)
+                    is ManualTransfer.Step.Write -> getString(R.string.manual_packet_sent, step.index + 1, step.total)
+                }
+                manualDecision = { accepted ->
+                    manualDecision = null
+                    next.set(accepted)
+                    decided.countDown()
+                    refreshLogButtons()
+                }
+                refreshLogButtons()
+            }
+        }
+        decided.await()
+        if (abandoned.get()) throw InterruptedException()
+        return next.get()
     }
 
     private fun startBackup() {
@@ -1072,6 +1189,7 @@ class MainActivity : Activity() {
             }
             post {
                 worker = null
+                manualDecision = null
                 if (origin == Screen.FLASH) {
                     flashStatus.text = result
                     finishEstimate(failed)
@@ -1106,29 +1224,31 @@ class MainActivity : Activity() {
     private fun refreshControls() {
         val busy = worker != null
         val flash = area == MemoryArea.FLASH
-        val recovery = flash && pending
+        val manual = manualMode
+        val recovery = flash && pending && !manual
         val controls = pane
         val ready = !controls.readingFile && controls.selection != null
-        exportLog.isEnabled = !busy && logLines.isNotEmpty()
+        val writable = ready && (!manual || runCatching { manualPackets(checkNotNull(controls.selection).blocks, area) }.isSuccess)
+        refreshLogButtons()
         updateBackCallback(busy || screen != Screen.FLASH)
         toolbar.menu.let { for (i in 0 until it.size()) it.getItem(i).isEnabled = !busy }
         tabs.values.forEach { it.isEnabled = !busy }
         controls.picker.isEnabled = !busy && !controls.readingFile
         controls.picker.setText(when {
-            recovery -> R.string.pick_recovery_hex
+            recovery && !manual -> R.string.pick_recovery_hex
             flash -> R.string.pick_hex
             else -> R.string.pick_eep
         })
-        controls.backup.isEnabled = !busy && !recovery && ready
-        controls.compare.isEnabled = !busy && ready
-        controls.write.isEnabled = busy || !controls.readingFile && (recovery || ready)
+        controls.backup.isEnabled = !busy && !recovery && ready && !manual
+        controls.compare.isEnabled = !busy && ready && !manual
+        controls.write.isEnabled = busy || !controls.readingFile && (recovery || writable)
         controls.write.setText(when {
             busy -> R.string.cancel
             recovery && useRecoveryFile -> R.string.restore_flash
             recovery -> R.string.resume_flash
             else -> R.string.start_flash
         })
-        listOf(duration, correction, preparation, password, eepromPassword, save, tune, test, info)
+        listOf(duration, correction, preparation, password, eepromPassword, save, tune, test, info, manualConfirm)
             .forEach { it.isEnabled = !busy }
         fullBackup.isEnabled = !busy
         stopTest.visibility = if (busy) View.VISIBLE else View.GONE
@@ -1158,8 +1278,18 @@ class MainActivity : Activity() {
                 }
             }
         })
-        copyLog.isEnabled = logLines.isNotEmpty()
-        exportLog.isEnabled = worker == null && logLines.isNotEmpty()
+        refreshLogButtons()
+    }
+
+    /** In manual mode the log buttons become Repeat and Next, active only while a reply awaits the user's decision. */
+    private fun refreshLogButtons() {
+        val waiting = manualDecision != null
+        for (panel in panes.values) {
+            panel.copyLog.setText(if (manualMode) R.string.manual_repeat else R.string.log_copy)
+            panel.exportLog.setText(if (manualMode) R.string.manual_next else R.string.log_save)
+            panel.copyLog.isEnabled = if (manualMode) waiting else panel.logLines.isNotEmpty()
+            panel.exportLog.isEnabled = if (manualMode) waiting else worker == null && panel.logLines.isNotEmpty()
+        }
     }
 
     private fun clearLog() {
@@ -1178,6 +1308,16 @@ class MainActivity : Activity() {
     }
 
     private fun describeFile(file: Selection, memory: MemoryArea) {
+        if (manualMode) {
+            panes.getValue(memory).fileDetails.text = try {
+                val packets = manualPackets(file.blocks, memory)
+                getString(if (memory == MemoryArea.FLASH) R.string.manual_file_pages else R.string.manual_file_packets,
+                    packets.size, file.blocks.sumOf { it.data.size })
+            } catch (error: InvalidFlashData) {
+                getString(error.messageId, *error.messageArgs)
+            }
+            return
+        }
         val timing = loadTiming()
         val key = savedPassword(memory)
         val details = if (memory == MemoryArea.FLASH) {
