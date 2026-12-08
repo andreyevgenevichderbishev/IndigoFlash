@@ -5,6 +5,10 @@
     <string name="camera_exposure_short">0.5 ms</string>
     <string name="camera_exposure_long">1/30 s</string>
     <string name="camera_exposure_auto">Auto exposure</string>
+    <string name="camera_fix_ev">Set fixed exposure compensation</string>
+    <string name="camera_fix_ev_only_auto">Fixed exposure compensation requires auto exposure</string>
+    <string name="camera_ev_level">Exposure compensation</string>
+    <string name="camera_ev_value">%1$+.2f EV</string>
     <string name="camera_boost" formatted="false">100% digital gain</string>
     <string name="camera_daylight">White balance · daylight</string>
     <string name="camera_linear">Linear tone curve</string>
@@ -34,6 +38,7 @@
     <string name="details_signal">Contrast %1$.1f · transitions %2$d</string>
     <string name="details_camera_used">Camera %1$s · physical ID %2$s · YUV %3$s</string>
     <string name="details_exposure">Exposure %1$s → %2$s ms · ISO %3$s · row readout %4$s ms</string>
+    <string name="details_ev">Exposure compensation %1$s → %2$s</string>
     <string name="details_frames">Frames %1$d · matched %2$d · FPS %3$s · samples %4$d</string>
     <string name="details_delays">After TX, ms · opened %1$s · session ready %2$s · first image %3$s · first exposure %4$s</string>
     <string name="details_processing_requested">Requested processing · %1$s</string>

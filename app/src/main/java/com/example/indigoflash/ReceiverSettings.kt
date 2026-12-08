@@ -12,6 +12,21 @@ internal enum class ReceiverExposure(val label: Int, val nanos: Long?) {
     AUTO(R.string.camera_exposure_auto, null),
 }
 
+internal data class CameraEvRange(val steps: IntRange, val evPerStep: Double) {
+    fun requestedSteps(settings: ReceiverSettings, manualExposure: Boolean): Int? =
+        if (!manualExposure && settings.fixExposureCompensation) settings.exposureCompensationSteps.coerceIn(steps)
+        else null
+
+    companion object {
+        fun from(camera: C): CameraEvRange? {
+            val range = camera.get(C.CONTROL_AE_COMPENSATION_RANGE) ?: return null
+            val step = camera.get(C.CONTROL_AE_COMPENSATION_STEP)?.toDouble() ?: return null
+            if (range.lower >= range.upper || !step.isFinite() || step <= 0) return null
+            return CameraEvRange(range.lower..range.upper, step)
+        }
+    }
+}
+
 internal enum class CameraProcessing(val label: Int) {
     BOOST(R.string.camera_boost),
     DAYLIGHT(R.string.camera_daylight),
@@ -52,6 +67,8 @@ internal data class ReceiverSettings(
     val size: Size? = null,
     val exposure: ReceiverExposure = ReceiverExposure.SHORT,
     val processing: Set<CameraProcessing> = setOf(CameraProcessing.LINEAR),
+    val fixExposureCompensation: Boolean = false,
+    val exposureCompensationSteps: Int = 0,
 )
 
 internal class ReceiverPreferences(context: Context) {
@@ -66,6 +83,8 @@ internal class ReceiverPreferences(context: Context) {
             ReceiverExposure.entries.firstOrNull { it.name == exposure } ?: ReceiverExposure.SHORT,
             if (selected == null) setOf(CameraProcessing.LINEAR)
             else CameraProcessing.entries.filterTo(mutableSetOf()) { it.name in selected },
+            prefs.getBoolean("fix_ev_$cameraId", false),
+            prefs.getInt("ev_steps_$cameraId", 0),
         )
     }
 
@@ -73,6 +92,8 @@ internal class ReceiverPreferences(context: Context) {
         prefs.edit().putString("size_$cameraId", settings.size?.toString())
             .putString("exposure", settings.exposure.name)
             .putStringSet("processing", settings.processing.mapTo(mutableSetOf()) { it.name })
+            .putBoolean("fix_ev_$cameraId", settings.fixExposureCompensation)
+            .putInt("ev_steps_$cameraId", settings.exposureCompensationSteps)
             .apply()
     }
 }

@@ -12,16 +12,21 @@ import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
 import android.net.Uri
 import android.os.Looper
 import android.os.LocaleList
+import android.util.Range
+import android.util.Rational
 import android.util.Size
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebView
 import android.widget.EditText
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.ScrollView
+import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toolbar
 import java.io.File
@@ -42,6 +47,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowDialog
 import org.robolectric.shadows.ShadowCameraCharacteristics
 import org.robolectric.shadows.StreamConfigurationMapBuilder
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "ru")
@@ -198,6 +204,49 @@ class IndigoFlashUiTest {
         controller.pause().stop().destroy()
     }
 
+    @Test fun fixedExposureCompensationPersistsTheCameraStep() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        val characteristics = ShadowCameraCharacteristics.newCameraCharacteristics()
+        val metadata = shadowOf(characteristics)
+        metadata.set(CameraCharacteristics.LENS_FACING, CameraCharacteristics.LENS_FACING_BACK)
+        metadata.set(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE, Rect(0, 0, 4000, 3000))
+        metadata.set(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP,
+            StreamConfigurationMapBuilder.newBuilder().addOutputSize(ImageFormat.YUV_420_888, Size(640, 480)).build())
+        metadata.set(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE, Range(-6, 6))
+        metadata.set(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP, Rational(1, 3))
+        ReflectionHelpers.setField(characteristics, "mAvailableRequestKeys", emptyList<CaptureRequest.Key<*>>())
+        shadowOf(activity.getSystemService(CameraManager::class.java)).addCamera("0", characteristics)
+
+        val root = activity.findViewById<ViewGroup>(android.R.id.content)
+        views(root).filterIsInstance<Toolbar>().single().menu.performIdentifierAction(R.string.settings, 0)
+        root.findViewWithTag<Button>("receiver_settings").performClick()
+        val dialog = ShadowDialog.getLatestDialog() as AlertDialog
+        val fields = views(checkNotNull(dialog.window).decorView)
+        val fixedEv = fields.filterIsInstance<CheckBox>().single { it.text == activity.getString(R.string.camera_fix_ev) }
+        val level = fields.filterIsInstance<Spinner>().last()
+        assertTrue(fixedEv.isEnabled)
+        assertFalse(level.isEnabled)
+        fixedEv.performClick()
+        assertTrue(level.isEnabled)
+        assertEquals(activity.getString(R.string.camera_ev_value, -1.0), level.getItemAtPosition(3))
+        level.setSelection(3)
+        dialog.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val preferences = ReceiverPreferences(activity)
+        val saved = preferences.load("0")
+        assertTrue(saved.fixExposureCompensation)
+        assertEquals(-3, saved.exposureCompensationSteps)
+        assertFalse(preferences.load("1").fixExposureCompensation)
+        val range = checkNotNull(CameraEvRange.from(characteristics))
+        assertEquals(-3, range.requestedSteps(saved, manualExposure = false))
+        assertEquals(null, range.requestedSteps(saved, manualExposure = true))
+        assertEquals(null, range.requestedSteps(saved.copy(fixExposureCompensation = false), manualExposure = false))
+        assertEquals(-6, range.requestedSteps(saved.copy(exposureCompensationSteps = -12), manualExposure = false))
+        controller.pause().stop().destroy()
+    }
+
     @Test fun detailedCaptureExportsSignalAndAllDecoderResults() {
         val raw = object : OpticalSamples {
             override val size = 3
@@ -205,7 +254,7 @@ class IndigoFlashUiTest {
             override fun light(index: Int) = if (index == 1) 240.0 else 4.0
         }
         val info = CameraCaptureInfo("0", Size(640, 480), setOf(CameraProcessing.LINEAR),
-            500_000, null, 30.0, 6, 5, 123L, 456L, 789L)
+            null, null, 30.0, 6, 5, 123L, 456L, 789L, requestedEv = -1.0, reportedEv = -1.0)
         val details = OpticalCaptureDetails(info, raw)
         val expected = GekkoBootReply(GekkoBootCommand.FLASH_UNLOCK)
         val result = OpticalSignal.Analysis(25_000_000.0, 0.0, 2, listOf(0x81, 0x55, 0x2a),
@@ -217,6 +266,8 @@ class IndigoFlashUiTest {
         val csv = StringWriter().apply { details.writeCsv(reply, this) }.toString()
         assertTrue(csv.contains("# phase_vote_hex,\"81 55 2A\""))
         assertTrue(csv.contains("# center_vote_hex,\"\""))
+        assertTrue(csv.contains("# requested_exposure_compensation_ev,\"-1.0\""))
+        assertTrue(csv.contains("# reported_exposure_compensation_ev,\"-1.0\""))
         assertTrue(csv.contains("sensor_timestamp_ns,time_from_first_ns,luma_y"))
         assertTrue(csv.contains("2250000,250000,240.0"))
         assertEquals(500_000L, details.graph?.span)

@@ -5,6 +5,10 @@
     <string name="camera_exposure_short">0,5 мс</string>
     <string name="camera_exposure_long">1/30 с</string>
     <string name="camera_exposure_auto">Автоэкспозиция</string>
+    <string name="camera_fix_ev">Зафиксировать экспокоррекцию</string>
+    <string name="camera_fix_ev_only_auto">Фиксация экспокоррекции доступна при автоэкспозиции</string>
+    <string name="camera_ev_level">Уровень экспокоррекции</string>
+    <string name="camera_ev_value">%1$+.2f EV</string>
     <string name="camera_boost" formatted="false">Цифровое усиление 100%</string>
     <string name="camera_daylight">Баланс белого · дневной свет</string>
     <string name="camera_linear">Линейная тоновая кривая</string>
@@ -34,6 +38,7 @@
     <string name="details_signal">Контраст %1$.1f · переходов %2$d</string>
     <string name="details_camera_used">Камера %1$s · физический ID %2$s · YUV %3$s</string>
     <string name="details_exposure">Выдержка %1$s → %2$s мс · ISO %3$s · считывание строк %4$s мс</string>
+    <string name="details_ev">Экспокоррекция %1$s → %2$s</string>
     <string name="details_frames">Кадров %1$d · сопоставлено %2$d · FPS %3$s · отсчётов %4$d</string>
     <string name="details_delays">После отправки, мс · открытие %1$s · готовность %2$s · первый кадр %3$s · экспозиция %4$s</string>
     <string name="details_processing_requested">Обработка, запрос · %1$s</string>

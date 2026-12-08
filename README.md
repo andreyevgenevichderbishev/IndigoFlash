@@ -1,4 +1,4 @@
-# Indigo Flash Ext 2.9.1
+# Indigo Flash Ext
 
 Отдельное Android-приложение для оптической записи Intel HEX на Indigo Linear 1.7 с загрузчиком Gekko TFB 1.1 и ATtiny44. Конфигурация профилей EEPROM выполняется в Gekko UI.
 

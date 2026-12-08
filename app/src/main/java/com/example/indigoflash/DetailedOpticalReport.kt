@@ -17,13 +17,15 @@ import java.util.Locale
 internal data class CameraReading(
     val timestamp: Long, val exposure: Long?, val iso: Int?, val skew: Long?, val physicalId: String?,
     val boost: Int?, val whiteBalance: Int?, val tone: Int?, val noiseReduction: Int?,
+    val exposureCompensationSteps: Int?,
 ) {
     companion object {
         fun from(timestamp: Long, frame: Result) = CameraReading(timestamp, frame.get(Result.SENSOR_EXPOSURE_TIME),
             frame.get(Result.SENSOR_SENSITIVITY), frame.get(Result.SENSOR_ROLLING_SHUTTER_SKEW),
             if (Build.VERSION.SDK_INT >= 29) frame.get(Result.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) else null,
             frame.get(Result.CONTROL_POST_RAW_SENSITIVITY_BOOST), frame.get(Result.CONTROL_AWB_MODE),
-            frame.get(Result.TONEMAP_MODE), frame.get(Result.NOISE_REDUCTION_MODE))
+            frame.get(Result.TONEMAP_MODE), frame.get(Result.NOISE_REDUCTION_MODE),
+            frame.get(Result.CONTROL_AE_EXPOSURE_COMPENSATION))
     }
 }
 
@@ -31,6 +33,7 @@ internal data class CameraCaptureInfo(
     val id: String, val size: Size, val processing: Set<CameraProcessing>, val requestedExposure: Long?,
     val reading: CameraReading?, val fps: Double?, val images: Int, val matchedFrames: Int,
     val opened: Long?, val sessionReady: Long?, val firstImage: Long?,
+    val requestedEv: Double? = null, val reportedEv: Double? = null,
 )
 
 internal class OpticalCaptureDetails(val camera: CameraCaptureInfo, val samples: OpticalSamples?) {
@@ -53,6 +56,8 @@ internal class OpticalCaptureDetails(val camera: CameraCaptureInfo, val samples:
         property("bit_ns", reply.bitNanos)
         property("requested_exposure_ns", camera.requestedExposure)
         property("measured_exposure_ns", actual?.exposure)
+        property("requested_exposure_compensation_ev", camera.requestedEv)
+        property("reported_exposure_compensation_ev", camera.reportedEv)
         property("iso", actual?.iso)
         property("rolling_shutter_skew_ns", actual?.skew)
         property("measured_fps", camera.fps)
@@ -178,6 +183,10 @@ internal class DetailedOpticalReport(private val context: Context) {
             appendLine(s(R.string.details_camera_used, camera.id, actual?.physicalId ?: "—", camera.size))
             appendLine(s(R.string.details_exposure, ms(camera.requestedExposure), ms(actual?.exposure),
                 actual?.iso ?: "—", ms(actual?.skew)))
+            camera.requestedEv?.let { ev ->
+                appendLine(s(R.string.details_ev, s(R.string.camera_ev_value, ev),
+                    camera.reportedEv?.let { s(R.string.camera_ev_value, it) } ?: "—"))
+            }
             appendLine(s(R.string.details_frames, camera.images, camera.matchedFrames,
                 camera.fps?.let { "%.1f".format(Locale.ROOT, it) } ?: "—", reply.details.samples?.size ?: 0))
             appendLine(s(R.string.details_delays, ms(camera.opened), ms(camera.sessionReady),

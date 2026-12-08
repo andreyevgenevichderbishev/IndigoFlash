@@ -352,16 +352,33 @@ class MainActivity : Activity() {
         resolution.isEnabled = sizes.size > 1
         val exposure = addCameraSelector(content, R.string.camera_exposure,
             ReceiverExposure.entries.map { getString(it.label) })
-        exposure.setSelection(saved.exposure.ordinal)
         exposure.isEnabled = receiver?.supportsManualExposure == true
+        exposure.setSelection(if (exposure.isEnabled) saved.exposure.ordinal else ReceiverExposure.AUTO.ordinal)
+        val evRange = receiver?.characteristics?.let(CameraEvRange::from)
+        val fixedEv = CheckBox(this).apply {
+            isChecked = saved.fixExposureCompensation
+            content.addView(this, spaced(8))
+        }
+        val evSteps = evRange?.steps
+        val evLevel = addCameraSelector(content, R.string.camera_ev_level, evRange?.let { range ->
+            range.steps.map { getString(R.string.camera_ev_value, it * range.evPerStep) }
+        } ?: listOf("—"))
+        if (evSteps != null) evLevel.setSelection(saved.exposureCompensationSteps.coerceIn(evSteps) - evSteps.first)
         val checks = CameraProcessing.entries.associateWith { option ->
             CheckBox(this).apply {
                 isChecked = option in saved.processing
                 content.addView(this, LinearLayout.LayoutParams(-1, -2))
             }
         }
-        fun updateProcessingControls() {
+        fun updateCameraControls() {
             val manual = exposure.isEnabled && exposure.selectedItemPosition != ReceiverExposure.AUTO.ordinal
+            fixedEv.isEnabled = evRange != null && !manual
+            fixedEv.text = when {
+                evRange == null -> getString(R.string.camera_option_unavailable, getString(R.string.camera_fix_ev))
+                manual -> getString(R.string.camera_fix_ev_only_auto)
+                else -> getString(R.string.camera_fix_ev)
+            }
+            evLevel.isEnabled = fixedEv.isEnabled && fixedEv.isChecked
             checks.forEach { (option, box) ->
                 val supported = receiver?.let { option.supported(it.characteristics, manual) } == true
                 box.isEnabled = supported
@@ -369,9 +386,10 @@ class MainActivity : Activity() {
                     else getString(R.string.camera_option_unavailable, getString(option.label))
             }
         }
-        updateProcessingControls()
+        updateCameraControls()
+        fixedEv.setOnCheckedChangeListener { _, checked -> evLevel.isEnabled = fixedEv.isEnabled && checked }
         exposure.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) = updateProcessingControls()
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) = updateCameraControls()
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         }
         cameraDialog = AlertDialog.Builder(this)
@@ -381,8 +399,10 @@ class MainActivity : Activity() {
             .setPositiveButton(R.string.save) { _, _ ->
                 receiverPreferences.save(receiver?.id, ReceiverSettings(
                     sizes.getOrNull(resolution.selectedItemPosition),
-                    ReceiverExposure.entries[exposure.selectedItemPosition],
+                    if (exposure.isEnabled) ReceiverExposure.entries[exposure.selectedItemPosition] else saved.exposure,
                     checks.filterValues { it.isChecked }.keys,
+                    fixedEv.isChecked,
+                    evSteps?.let { it.first + evLevel.selectedItemPosition } ?: saved.exposureCompensationSteps,
                 ))
             }.show()
         cameraDialog?.setOnDismissListener { cameraDialog = null }

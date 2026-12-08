@@ -48,6 +48,7 @@ internal class FlashCalibrationCamera(
     private val handler = Handler(worker.looper)
     private val manager = context.getSystemService(CameraManager::class.java)
     private val characteristics = receiver.characteristics
+    private val evRange = CameraEvRange.from(characteristics)
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var reader: ImageReader? = null
@@ -60,6 +61,7 @@ internal class FlashCalibrationCamera(
     private var firstFrame: Long? = null
     private val size = options.size?.takeIf { it in receiver.sizes } ?: receiver.size
     private var requestedExposure: Long? = null
+    private var requestedEvSteps: Int? = null
     private var openedDelay: Long? = null
     private var sessionDelay: Long? = null
     private var firstResult: CameraReading? = null
@@ -155,6 +157,11 @@ internal class FlashCalibrationCamera(
                 set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(33_333_333L, requested))
                 set(CaptureRequest.SENSOR_EXPOSURE_TIME, requested)
                 set(CaptureRequest.SENSOR_SENSITIVITY, iso.clamp(400))
+            }
+            requestedEvSteps = evRange?.requestedSteps(options, requestedExposure != null)
+            requestedEvSteps?.let { steps ->
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, steps)
             }
         }
         standardRequest = builder.build()
@@ -380,8 +387,11 @@ internal class FlashCalibrationCamera(
             val span = lastTimestamp - it.timestamp
             if (frameCount > 1 && span > 0) (frameCount - 1) * 1e9 / span else null
         }
+        val evStep = evRange?.evPerStep?.takeIf { requestedEvSteps != null }
         val info = CameraCaptureInfo(receiver.id, size, options.processing, requestedExposure, firstResult,
-            measuredFps, imageCount, matchedCount, openedDelay, sessionDelay, firstFrame)
+            measuredFps, imageCount, matchedCount, openedDelay, sessionDelay, firstFrame,
+            requestedEv = requestedEvSteps?.let { evStep?.times(it) },
+            reportedEv = evStep?.let { step -> firstResult?.exposureCompensationSteps?.times(step) })
         if (cancelled || expected == null) {
             frames.clear()
             callback(Capture(exposureDelay, toneMap, cameraInfo = info), error)
