@@ -9,8 +9,8 @@ android {
         applicationId = "com.example.indigoflash"
         minSdk = 24
         targetSdk = 36
-        versionCode = 30
-        versionName = "2.6.3"
+        versionCode = 31
+        versionName = "2.6.4"
     }
     androidResources.localeFilters += listOf("en", "ru")
     compileOptions {

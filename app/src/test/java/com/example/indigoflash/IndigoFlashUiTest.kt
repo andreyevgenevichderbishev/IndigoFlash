@@ -63,6 +63,29 @@ class IndigoFlashUiTest {
         controller.pause().stop().destroy()
     }
 
+    @Test @Suppress("DEPRECATION") fun manualConfirmationFollowsLinkReportAndTurnsLogButtonsIntoRepeatAndNext() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        val root = activity.findViewById<ViewGroup>(android.R.id.content)
+        val toolbar = views(root).filterIsInstance<Toolbar>().single()
+        toolbar.menu.performIdentifierAction(R.string.settings, 0)
+        val manual = root.findViewWithTag<android.widget.CheckBox>("manual_confirm")
+        assertEquals("Ручной режим. Небезопасно.", manual.text.toString())
+        assertFalse(manual.isChecked)
+        val settingsViews = views(root)
+        assertTrue(settingsViews.indexOf(manual) > settingsViews.indexOf(root.findViewWithTag<TextView>("link_report")))
+        manual.performClick()
+        assertTrue(activity.getSharedPreferences("optical-timing", 0).getBoolean("manualConfirm", false))
+        activity.onBackPressed()
+        fun shown(text: String) = views(root).filterIsInstance<Button>().single { it.text.toString() == text && it.isShown }
+        assertFalse(shown("Повторить").isEnabled)
+        assertFalse(shown("Дальше").isEnabled)
+        assertFalse(shown("Создать патч восстановления").isEnabled)
+        assertFalse(shown("Сравнить с Flash").isEnabled)
+        assertTrue(shown("Выбрать .hex").isEnabled)
+        controller.pause().stop().destroy()
+    }
+
     @Test fun opensFileScreenSettingsAndProtocolHelp() {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val activity = controller.get()
