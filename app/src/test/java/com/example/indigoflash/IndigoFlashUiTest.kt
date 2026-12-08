@@ -70,7 +70,7 @@ class IndigoFlashUiTest {
         val toolbar = views(root).filterIsInstance<Toolbar>().single()
         toolbar.menu.performIdentifierAction(R.string.settings, 0)
         val manual = root.findViewWithTag<android.widget.CheckBox>("manual_confirm")
-        assertEquals("Ручное подтверждение (Небезопасно. Не рекомендуется)", manual.text.toString())
+        assertEquals("Ручной режим. Небезопасно.", manual.text.toString())
         assertFalse(manual.isChecked)
         val settingsViews = views(root)
         assertTrue(settingsViews.indexOf(manual) > settingsViews.indexOf(root.findViewWithTag<TextView>("link_report")))

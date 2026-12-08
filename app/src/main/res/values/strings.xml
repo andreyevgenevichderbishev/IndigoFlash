@@ -167,7 +167,7 @@
     <string name="flash_invalid_journal">Could not read the interrupted-write record.</string>
     <string name="flash_command_reply">No valid reply to command 0x%1$s.</string>
     <string name="operation_unknown">An unexpected error occurred.</string>
-    <string name="manual_confirm">Manual confirmation (Unsafe. Not recommended)</string>
+    <string name="manual_confirm">Manual mode. Unsafe.</string>
     <string name="manual_repeat">Repeat</string>
     <string name="manual_next">Next</string>
     <string name="manual_file_pages">%1$d pages · %2$d bytes · one page per transmission</string>
