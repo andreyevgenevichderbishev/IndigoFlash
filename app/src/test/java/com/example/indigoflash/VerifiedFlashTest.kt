@@ -12,6 +12,72 @@ class VerifiedFlashTest {
     private val page = 64
     private val boot = header + page
 
+    @Test fun deltaUsesFileBytesAndKeepsFlashPageSpansAndResetWord() {
+        val file = listOf(FlashBlock(0, byteArrayOf(5, 0xc0.toByte(), 1, 3, 4)))
+        val current = listOf(FlashBlock(0, byteArrayOf(7, 0xc0.toByte(), 1, 9, 4)))
+        val flash = memoryDelta(file, current, MemoryArea.FLASH).single()
+        assertEquals(0, flash.address)
+        assertArrayEquals(byteArrayOf(5, 0xc0.toByte(), 1, 3), flash.data)
+        assertArrayEquals(byteArrayOf(5, 0xc0.toByte()), memoryDelta(
+            listOf(FlashBlock(0, byteArrayOf(5))), current, MemoryArea.FLASH).single().data)
+        val eeprom = memoryDelta(file, current, MemoryArea.EEPROM)
+        assertEquals(listOf(0, 3), eeprom.map { it.address })
+        assertArrayEquals(byteArrayOf(5), eeprom[0].data)
+        assertArrayEquals(byteArrayOf(3), eeprom[1].data)
+        assertEquals(emptyList<FlashBlock>(), memoryDelta(file, file, MemoryArea.FLASH))
+    }
+
+    @Test fun fullBackupRequiresBothUnlocksEvenForEepromOnly() {
+        val lamp = Lamp()
+        val keys = listOf(LegacyProtocol.stockFlashPassword, LegacyProtocol.stockEepromPassword)
+        lamp.rejectEepromUnlock = true
+        assertThrows(FlashStateFailure::class.java) {
+            readMemoryBackup(lamp, keys[0], keys[1], setOf(MemoryArea.EEPROM), Journal())
+        }
+        assertEquals(listOf(GekkoBootCommand.FLASH_UNLOCK, GekkoBootCommand.EEPROM_UNLOCK), lamp.commands.map { it.command })
+
+        lamp.rejectEepromUnlock = false
+        lamp.commands.clear()
+        val files = readMemoryBackup(lamp, keys[0], keys[1], setOf(MemoryArea.EEPROM), Journal())
+        assertEquals(setOf("indigo-eeprom.eep"), files.keys)
+        assertArrayEquals(lamp.eeprom, IntelHex.parse(files.getValue("indigo-eeprom.eep").reader()).single().data)
+        assertEquals(0, lamp.commands.count { it.command == GekkoBootCommand.FLASH_READ })
+
+        val both = readMemoryBackup(lamp, keys[0], keys[1], MemoryArea.entries.toSet(), Journal())
+        val output = java.io.ByteArrayOutputStream()
+        writeMemoryBackup(output, both)
+        java.util.zip.ZipInputStream(output.toByteArray().inputStream()).use { zip ->
+            assertEquals("indigo-flash.hex", zip.nextEntry.name)
+            val snapshot = IntelHex.parse(zip.readBytes().toString(Charsets.US_ASCII).reader()).single().data
+            assertEquals(header, snapshot.size)
+            assertArrayEquals(byteArrayOf(0x8b.toByte(), 0xc0.toByte()), snapshot.copyOf(2))
+            assertEquals("indigo-eeprom.eep", zip.nextEntry.name)
+        }
+    }
+
+    @Test fun eepromBackupAndWriteTouchOnlySelectedByteRanges() {
+        val lamp = Lamp()
+        val originalFlash = lamp.flash.copyOf()
+        val blocks = listOf(FlashBlock(2, byteArrayOf(0x0f)), FlashBlock(6, byteArrayOf(9, 8)))
+        val eeprom = EepromTransfer(GekkoFlashLink(lamp, area = MemoryArea.EEPROM))
+        val captured = eeprom.run(blocks, write = false, {}, { _, _ -> }, { error("Unexpected retry") })
+        assertEquals(listOf(2, 6), captured.map { it.address })
+        assertArrayEquals(byteArrayOf(55), captured[0].data)
+        assertArrayEquals(byteArrayOf(55, 55), captured[1].data)
+
+        val recovered = mutableListOf<Int>()
+        lamp.dropReplyAt = 2
+        eeprom.run(blocks, write = true, {}, { packet, byRead -> if (byRead) recovered += packet.address },
+            { error("A matching EEPROM packet must not be retried") })
+        assertEquals(listOf(2), recovered)
+        assertArrayEquals(byteArrayOf(55, 55, 0x0f, 55, 55, 55, 9, 8, 55), lamp.eeprom.copyOf(9))
+        assertArrayEquals(originalFlash, lamp.flash)
+        assertEquals(emptyList<GekkoBootReply>(), lamp.commands.filter { it.command in
+            setOf(GekkoBootCommand.FLASH_UNLOCK, GekkoBootCommand.FLASH_READ, GekkoBootCommand.FLASH_WRITE) })
+        assertEquals(listOf(128, 128), eepromPackets(listOf(FlashBlock(0, ByteArray(256)))).map { it.data.size })
+        assertThrows(InvalidFlashData::class.java) { eepromPackets(listOf(FlashBlock(255, byteArrayOf(1, 2)))) }
+    }
+
     @Test fun sparseHexIsSortedAndCoalescedAcrossExtendedAddressRecords() {
         val hex = listOf(
             record(2, 0, 0, 1),
@@ -327,6 +393,7 @@ class VerifiedFlashTest {
     }
 
     private inner class Lamp(receiveBytes: Int = 132, correctMcu: Boolean = true) : BootExchange {
+        val eeprom = ByteArray(256) { 55 }
         val flash = ByteArray(4096) { 99 }.apply {
             this[0] = 0x5f
             this[1] = 0xc6.toByte()
@@ -336,6 +403,7 @@ class VerifiedFlashTest {
             this[header + 3] = 0
         }
         var dropReplyAt: Int? = null
+        var rejectEepromUnlock = false
         var rejectAt: Int? = null
         var rejectReadAt: Int? = null
         var corruptAt: Int? = null
@@ -355,6 +423,21 @@ class VerifiedFlashTest {
             commands += reply
             val body = when (reply.command) {
                 GekkoBootCommand.FLASH_UNLOCK -> listOf(0x55)
+                GekkoBootCommand.EEPROM_UNLOCK -> {
+                    assertEquals(LegacyProtocol.stockEepromPassword, wire.subList(2, wire.lastIndex).map { it.toChar() }.joinToString(""))
+                    listOf(if (rejectEepromUnlock) 0 else 0x55)
+                }
+                GekkoBootCommand.EEPROM_READ -> {
+                    assertEquals(reply.address, wire[2] or (wire[3] shl 8))
+                    assertEquals(reply.count, wire[4])
+                    wire.subList(2, 4) + eeprom.copyOfRange(reply.address, reply.address + reply.count).map { it.toInt() and 255 }
+                }
+                GekkoBootCommand.EEPROM_WRITE -> {
+                    assertEquals(reply.address, wire[2] or (wire[3] shl 8))
+                    wire.subList(4, wire.lastIndex).map(Int::toByte).toByteArray().copyInto(eeprom, reply.address)
+                    if (dropReplyAt == reply.address) return emptyList()
+                    listOf(reply.count)
+                }
                 GekkoBootCommand.BOOT_INFO -> bootInfo
                 GekkoBootCommand.MCU_INFO -> mcuInfo
                 GekkoBootCommand.FLASH_READ -> {

@@ -21,6 +21,7 @@ import android.util.Size
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebView
+import android.widget.Button
 import android.widget.EditText
 import android.widget.ScrollView
 import android.widget.TextView
@@ -117,10 +118,30 @@ class IndigoFlashUiTest {
         val report = shown("Отчёт о связи")
         assertEquals("", root.findViewWithTag<TextView>("link_report").text.toString())
         val settingsViews = views(root)
-        val password = settingsViews.filterIsInstance<EditText>().last()
         val passwordLabel = shown("Пароль Flash (пусто — штатный)")
-        assertEquals(password.id, passwordLabel.labelFor)
+        val password = root.findViewById<EditText>(passwordLabel.labelFor)
         assertTrue(settingsViews.indexOf(password) > settingsViews.indexOf(report))
+        val eepromPassword = root.findViewById<EditText>(shown("Пароль EEPROM (пусто — штатный)").labelFor)
+        assertTrue(settingsViews.indexOf(eepromPassword) > settingsViews.indexOf(password))
+        val fullBackup = settingsViews.filterIsInstance<Button>().single { it.text == activity.getString(R.string.memory_backup) }
+        assertFalse(fullBackup.isShown)
+        password.setText("flash-key")
+        assertFalse(fullBackup.isShown)
+        eepromPassword.setText("eeprom-key")
+        assertTrue(fullBackup.isShown)
+        fullBackup.performClick()
+        val choices = ShadowDialog.getLatestDialog() as AlertDialog
+        val list = choices.listView
+        list.measure(View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(240, View.MeasureSpec.EXACTLY))
+        list.layout(0, 0, 400, 240)
+        assertTrue(list.isItemChecked(0))
+        assertTrue(list.isItemChecked(1))
+        choices.dismiss()
+        shown("Сохранить").performClick()
+        val prefs = activity.getSharedPreferences("optical-timing", Activity.MODE_PRIVATE)
+        assertEquals("flash-key", prefs.getString("flashPassword", null))
+        assertEquals("eeprom-key", prefs.getString("eepromPassword", null))
         toolbar.menu.performIdentifierAction(R.string.help, 0)
         val help = views(root).filterIsInstance<WebView>().single()
         assertEquals("file:///android_asset/manual/ru.html", shadowOf(help).lastLoadedUrl)
@@ -337,6 +358,46 @@ class IndigoFlashUiTest {
         assertEquals("Карта Flash. Готово 0, в работе 0, осталось 1.", map.contentDescription.toString())
         val fileLabel = root.findViewWithTag<TextView>("selected_hex")
         assertEquals("fixture.hex", fileLabel.text.toString())
+        controller.pause().stop().destroy()
+    }
+
+    @Test fun eepromTabKeepsItsOwnFileAndHidesTheFlashMap() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        val root = activity.findViewById<ViewGroup>(android.R.id.content)
+        fun shown(text: String) = views(root).filterIsInstance<TextView>().single { it.text.toString() == text && it.isShown }
+        fun pick(button: String, name: String) {
+            val choose = shown(button)
+            choose.performClick()
+            val request = shadowOf(activity).nextStartedActivityForResult
+            val file = File(activity.cacheDir, name).apply {
+                writeText(":010002000FEE\n:0100060009F0\n:00000001FF\n")
+            }
+            shadowOf(activity).callOnActivityResult(request.requestCode, Activity.RESULT_OK, Intent().setData(Uri.fromFile(file)))
+            for (attempt in 0 until 150) {
+                shadowOf(Looper.getMainLooper()).idle()
+                if (choose.isEnabled) break
+                Thread.sleep(10)
+            }
+        }
+        assertTrue(root.findViewWithTag<View>("tab_flash").isSelected)
+        assertFalse(shown("Сравнить с Flash").isEnabled)
+        pick("Выбрать .hex", "profile.eep")
+        assertFalse(shown("Записать в фонарь").isEnabled)
+        assertTrue(views(root).filterIsInstance<TextView>().any { it.isShown && it.text.contains("Файл .eep открывается во вкладке EEPROM.") })
+        root.findViewWithTag<View>("tab_eeprom").performClick()
+        assertEquals(null, root.findViewWithTag<FlashPageMap>("flash_page_map"))
+        assertFalse(shown("Сравнить с EEPROM").isEnabled)
+        pick("Выбрать .eep", "profile.eep")
+        assertTrue(shown("Создать патч восстановления").isEnabled)
+        assertTrue(shown("Записать в фонарь").isEnabled)
+        assertTrue(shown("Сравнить с EEPROM").isEnabled)
+        assertTrue(shown("profile.eep").isShown)
+        root.findViewWithTag<View>("tab_flash").performClick()
+        assertFalse(shown("Записать в фонарь").isEnabled)
+        assertTrue(root.findViewWithTag<FlashPageMap>("flash_page_map").isShown)
+        root.findViewWithTag<View>("tab_eeprom").performClick()
+        assertTrue(shown("profile.eep").isShown)
         controller.pause().stop().destroy()
     }
 

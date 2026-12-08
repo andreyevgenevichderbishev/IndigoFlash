@@ -8,6 +8,7 @@ import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.DialogInterface
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
@@ -54,39 +55,59 @@ class MainActivity : Activity() {
     private enum class Screen { FLASH, SETTINGS, HELP }
     private enum class Diagnostic { TUNE, TEST, INFO }
     private data class Selection(val uri: Uri, val name: String, val blocks: List<FlashBlock>)
+    private class MemoryPane(val logFile: File) {
+        var selection: Selection? = null
+        var readingFile = false
+        var backupText: String? = null
+        var deltaText: String? = null
+        val logLines = ArrayDeque<String>()
+        lateinit var view: View
+        lateinit var picker: Button
+        lateinit var backup: Button
+        lateinit var compare: Button
+        lateinit var write: Button
+        lateinit var selectedFile: TextView
+        lateinit var fileDetails: TextView
+        lateinit var status: TextView
+        lateinit var progress: TextView
+        lateinit var time: TextView
+        lateinit var logView: TextView
+        lateinit var logScroll: ScrollView
+        lateinit var copyLog: Button
+        lateinit var exportLog: Button
+    }
 
     private val prefs by lazy { getSharedPreferences("optical-timing", Context.MODE_PRIVATE) }
     private val journal by lazy { AndroidFlashJournal(applicationContext) }
     private val formatter by lazy { FlashReplyFormatter(this) }
-    private val logLines = ArrayDeque<String>()
-    private val logFile by lazy { File(filesDir, "indigo-flash.log") }
+    private val panes by lazy { MemoryArea.entries.associateWith { MemoryPane(File(filesDir, it.logName)) } }
+    private val tabs = mutableMapOf<MemoryArea, Button>()
+    private var area = MemoryArea.FLASH
+    private val pane get() = panes.getValue(area)
+    private val logLines get() = pane.logLines
+    private val logFile get() = pane.logFile
     private val clock = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     private val screenViews = mutableMapOf<Screen, View>()
     private var screen = Screen.FLASH
     private var previousScreen = Screen.FLASH
-    private var selection: Selection? = null
-    private var readingFile = false
     private var pending = false
     private var useRecoveryFile = false
     private var worker: Thread? = null
     private var permissionAction: (() -> Unit)? = null
+    private var backupDialog: AlertDialog? = null
     private var retryDialog: AlertDialog? = null
-    private var backupText: String? = null
+    private var pendingBackup: Map<String, String>? = null
     private var started = false
     private var backRegistered = false
     private val backCallback by lazy { OnBackInvokedCallback(::navigateBack) }
 
     private lateinit var toolbar: Toolbar
     private lateinit var host: FrameLayout
-    private lateinit var picker: Button
-    private lateinit var backup: Button
-    private lateinit var write: Button
-    private lateinit var selectedFile: TextView
-    private lateinit var fileDetails: TextView
-    private lateinit var flashStatus: TextView
+    private lateinit var memoryHost: FrameLayout
+    private val flashStatus get() = pane.status
     private lateinit var pageMap: FlashPageMap
-    private lateinit var progressCount: TextView
-    private lateinit var timeEstimate: TextView
+    private val progressCount get() = pane.progress
+    private val timeEstimate get() = pane.time
     private var operationStartedAt: Long? = null
     private var deadlineMillis = 0L
     private val updateCountdown = object : Runnable {
@@ -98,14 +119,15 @@ class MainActivity : Activity() {
             timeEstimate.postDelayed(this, 1000)
         }
     }
-    private lateinit var logView: TextView
-    private lateinit var logScroll: ScrollView
-    private lateinit var copyLog: Button
-    private lateinit var exportLog: Button
+    private val logView get() = pane.logView
+    private val copyLog get() = pane.copyLog
+    private val exportLog get() = pane.exportLog
     private lateinit var duration: EditText
     private lateinit var correction: EditText
     private lateinit var preparation: EditText
     private lateinit var password: EditText
+    private lateinit var eepromPassword: EditText
+    private lateinit var fullBackup: Button
     private lateinit var save: Button
     private lateinit var tune: Button
     private lateinit var test: Button
@@ -118,6 +140,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState?.getBoolean("eepromTab") == true) area = MemoryArea.EEPROM
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val root = column().apply { setBackgroundColor(color(R.color.canvas)) }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -141,16 +164,21 @@ class MainActivity : Activity() {
         setContentView(root)
         screenViews[Screen.FLASH] = flashScreen()
         screenViews[Screen.SETTINGS] = settingsScreen()
-        show(Screen.FLASH)
-        backupText = savedInstanceState?.getString("backupHex")
-        runCatching { logFile.readLines().takeLast(240) }.getOrNull()?.let { previous ->
-            logLines.addAll(previous)
-            renderLog()
+        show(if (savedInstanceState?.containsKey("memoryBackup") == true) Screen.SETTINGS else Screen.FLASH)
+        for ((memory, panel) in panes) {
+            panel.backupText = savedInstanceState?.getString(if (memory == MemoryArea.FLASH) "backupHex" else "backupEep")
+            panel.deltaText = savedInstanceState?.getString(if (memory == MemoryArea.FLASH) "deltaHex" else "deltaEep")
+            runCatching { panel.logFile.readLines().takeLast(240) }.getOrNull()?.let { panel.logLines.addAll(it) }
         }
+        pendingBackup = savedInstanceState?.getBundle("memoryBackup")?.let { bundle ->
+            bundle.keySet().associateWith { checkNotNull(bundle.getString(it)) }
+        }
+        renderLog()
         refreshPending()
         savedInstanceState?.getString("hexUri")?.let {
-            if (!pending || savedInstanceState.getBoolean("recoveryFile")) loadHex(Uri.parse(it))
+            if (!pending || savedInstanceState.getBoolean("recoveryFile")) loadHex(Uri.parse(it), MemoryArea.FLASH)
         }
+        savedInstanceState?.getString("eepUri")?.let { loadHex(Uri.parse(it), MemoryArea.EEPROM) }
         checkManualExposure()
     }
 
@@ -163,11 +191,22 @@ class MainActivity : Activity() {
     }
 
     private fun flashScreen() = column().apply {
-        addView(flashContent(), LinearLayout.LayoutParams(-1, 0, 1f))
-        addView(flashOperationDock())
-    }
-
-    private fun flashContent() = scroll { body ->
+        val row = LinearLayout(this@MainActivity).apply { setPadding(dp(16), dp(4), dp(16), 0) }
+        for ((memory, panel) in panes) {
+            tabs[memory] = button(if (memory == MemoryArea.FLASH) R.string.tab_flash else R.string.tab_eeprom,
+                secondary = true) { selectMemory(memory) }.apply {
+                val states = arrayOf(intArrayOf(android.R.attr.state_selected), intArrayOf())
+                backgroundTintList = ColorStateList(states, intArrayOf(color(R.color.accent), color(R.color.panel)))
+                setTextColor(ColorStateList(states, intArrayOf(color(R.color.on_accent), color(R.color.ink))))
+                tag = if (memory == MemoryArea.FLASH) "tab_flash" else "tab_eeprom"
+                row.addView(this, LinearLayout.LayoutParams(0, dp(48), 1f))
+            }
+            panel.view = column().apply {
+                addView(memoryContent(memory, panel), LinearLayout.LayoutParams(-1, 0, 1f))
+                addView(operationDock(panel))
+            }
+        }
+        addView(row)
         manualExposureWarning = panel { card ->
             card.addView(label(getString(R.string.flash_camera_manual_exposure_unavailable), 14f, bold = true))
         }.apply {
@@ -175,46 +214,81 @@ class MainActivity : Activity() {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             visibility = View.GONE
         }
-        body.addView(manualExposureWarning, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) })
+        addView(manualExposureWarning, LinearLayout.LayoutParams(-1, -2).apply {
+            marginStart = dp(16)
+            marginEnd = dp(16)
+            topMargin = dp(8)
+        })
+        memoryHost = FrameLayout(this@MainActivity)
+        addView(memoryHost, LinearLayout.LayoutParams(-1, 0, 1f))
+        showMemory()
+    }
+
+    private fun selectMemory(memory: MemoryArea) {
+        if (memory == area || worker != null || permissionAction != null) return
+        area = memory
+        showMemory()
+        pane.selection?.let { describeFile(it, area) }
+        renderLog()
+        refreshControls()
+    }
+
+    private fun showMemory() {
+        memoryHost.removeAllViews()
+        memoryHost.addView(pane.view, FrameLayout.LayoutParams(-1, -1))
+        tabs.forEach { (memory, tab) -> tab.isSelected = memory == area }
+    }
+
+    private fun memoryContent(memory: MemoryArea, controls: MemoryPane) = scroll { body ->
         body.addView(panel { card ->
-            card.addView(label(getString(R.string.firmware_file), 18f, bold = true))
-            selectedFile = label(getString(R.string.no_file), 17f, bold = true).apply {
+            card.addView(label(getString(if (memory == MemoryArea.FLASH) R.string.firmware_file else R.string.eeprom_file), 18f, bold = true))
+            controls.selectedFile = label(getString(R.string.no_file), 17f, bold = true).apply {
                 setTextIsSelectable(true)
                 tag = "selected_hex"
             }
-            card.addView(selectedFile, spaced(10))
-            fileDetails = label("", 13f, muted = true)
-            card.addView(fileDetails, spaced(2))
-            picker = button(R.string.pick_hex, secondary = true, ::pickHex)
-            card.addView(picker, spaced(12))
-            backup = button(R.string.backup_create, secondary = true) { requestCamera(::startBackup) }
-            card.addView(backup, spaced(4))
-            write = button(R.string.start_flash) {
-                if (worker != null) stopOperation() else requestCamera(::startFlash)
+            card.addView(controls.selectedFile, spaced(10))
+            controls.fileDetails = label("", 13f, muted = true)
+            card.addView(controls.fileDetails, spaced(2))
+            controls.picker = button(if (memory == MemoryArea.FLASH) R.string.pick_hex else R.string.pick_eep,
+                secondary = true) { pickHex(memory) }
+            card.addView(controls.picker, spaced(12))
+            controls.backup = button(R.string.backup_create, secondary = true) {
+                requestCamera { if (memory == MemoryArea.FLASH) startBackup() else startEeprom(write = false) }
             }
-            card.addView(write, spaced(6))
+            card.addView(controls.backup, spaced(4))
+            controls.write = button(R.string.start_flash) {
+                if (worker != null) stopOperation()
+                else requestCamera { if (memory == MemoryArea.FLASH) startFlash() else startEeprom(write = true) }
+            }
+            card.addView(controls.write, spaced(6))
+            controls.compare = button(if (memory == MemoryArea.FLASH) R.string.compare_flash else R.string.compare_eeprom,
+                secondary = true) { requestCamera(::startCompare) }
+            card.addView(controls.compare, spaced(4))
         })
         body.addView(panel { card ->
             card.addView(label(getString(R.string.log_title), 18f, bold = true), LinearLayout.LayoutParams(-1, -2))
             val actions = LinearLayout(this@MainActivity)
-            copyLog = button(R.string.log_copy, secondary = true, ::copyLog).apply { isEnabled = false }
-            actions.addView(copyLog, LinearLayout.LayoutParams(0, -2, 1f))
-            exportLog = button(R.string.log_save, secondary = true) { createDocument(EXPORT_LOG, "text/plain", "indigo-flash.txt") }
+            controls.copyLog = button(R.string.log_copy, secondary = true, ::copyLog).apply { isEnabled = false }
+            actions.addView(controls.copyLog, LinearLayout.LayoutParams(0, -2, 1f))
+            controls.exportLog = button(R.string.log_save, secondary = true) {
+                createDocument(if (memory == MemoryArea.FLASH) EXPORT_LOG else EXPORT_EEPROM_LOG,
+                    "text/plain", memory.logName.substringBeforeLast('.') + ".txt")
+            }
                 .apply { isEnabled = false }
-            actions.addView(exportLog, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(8) })
+            actions.addView(controls.exportLog, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(8) })
             card.addView(actions, spaced(4))
-            logView = logText("").apply { tag = "reply_log" }
-            logScroll = ScrollView(this@MainActivity).apply {
+            controls.logView = logText("").apply { tag = "reply_log" }
+            controls.logScroll = ScrollView(this@MainActivity).apply {
                 tag = "reply_log_scroll"
                 isFillViewport = true
                 isNestedScrollingEnabled = true
                 isVerticalScrollBarEnabled = true
                 setBackgroundColor(color(R.color.log_background))
-                addView(logView)
+                addView(controls.logView)
             }
-            card.addView(logScroll, LinearLayout.LayoutParams(-1, dp(230)).apply { topMargin = dp(10) })
+            card.addView(controls.logScroll, LinearLayout.LayoutParams(-1, dp(230)).apply { topMargin = dp(10) })
         }, spaced(14))
-        body.addView(panel { card ->
+        if (memory == MemoryArea.FLASH) body.addView(panel { card ->
             card.addView(label(getString(R.string.flash_map_title), 18f, bold = true))
             pageMap = FlashPageMap(this@MainActivity).apply {
                 tag = "flash_page_map"
@@ -224,21 +298,21 @@ class MainActivity : Activity() {
         }, spaced(14))
     }
 
-    private fun flashOperationDock() = column().apply {
+    private fun operationDock(panel: MemoryPane) = column().apply {
         tag = "flash_operation_dock"
         setPadding(dp(16), dp(10), dp(16), dp(12))
         setBackgroundColor(color(R.color.panel))
         visibility = View.GONE
-        flashStatus = operationLabel(14f).apply {
+        panel.status = operationLabel(14f).apply {
             tag = "flash_status"
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        addView(flashStatus)
-        progressCount = operationLabel(12f, muted = true).apply { tag = "flash_progress_count" }
-        addView(progressCount, spaced(4))
-        timeEstimate = operationLabel(12f, muted = true).apply { tag = "flash_eta" }
-        addView(timeEstimate, spaced(2))
-        val labels = listOf(flashStatus, progressCount, timeEstimate)
+        addView(panel.status)
+        panel.progress = operationLabel(12f, muted = true).apply { tag = "flash_progress_count" }
+        addView(panel.progress, spaced(4))
+        panel.time = operationLabel(12f, muted = true).apply { tag = "flash_eta" }
+        addView(panel.time, spaced(2))
+        val labels = listOf(panel.status, panel.progress, panel.time)
         val watcher = object : TextWatcher {
             override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) = Unit
@@ -259,9 +333,10 @@ class MainActivity : Activity() {
             showTiming(loadTiming())
             save = button(R.string.save, secondary = true) {
                 val timing = readTiming()
-                val key = readPassword()
-                if (timing != null && key != null) {
-                    saveTiming(timing, key)
+                val flashKey = readPassword(MemoryArea.FLASH)
+                val eepromKey = if (flashKey != null) readPassword(MemoryArea.EEPROM) else null
+                if (timing != null && flashKey != null && eepromKey != null) {
+                    saveTiming(timing, flashKey, eepromKey)
                     Toast.makeText(this@MainActivity, R.string.timing_saved, Toast.LENGTH_SHORT).show()
                 }
             }
@@ -286,8 +361,45 @@ class MainActivity : Activity() {
         body.addView(panel { card ->
             password = input(card, R.string.flash_password, secret = true)
             password.setText(prefs.getString("flashPassword", "").orEmpty())
+            eepromPassword = input(card, R.string.eeprom_password, secret = true)
+            eepromPassword.setText(prefs.getString("eepromPassword", "").orEmpty())
+            fullBackup = button(R.string.memory_backup, secondary = true, ::showMemoryBackupOptions)
+            card.addView(fullBackup, spaced(8))
+            val watcher = object : TextWatcher {
+                override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) = updateBackupButton()
+                override fun afterTextChanged(text: Editable?) = Unit
+            }
+            password.addTextChangedListener(watcher)
+            eepromPassword.addTextChangedListener(watcher)
+            updateBackupButton()
         }, spaced(14))
     }.apply { isFocusableInTouchMode = true }
+
+    private fun updateBackupButton() {
+        fullBackup.visibility = if (password.text.isNotEmpty() && eepromPassword.text.isNotEmpty()) View.VISIBLE else View.GONE
+    }
+
+    private fun showMemoryBackupOptions() {
+        val flashKey = readPassword(MemoryArea.FLASH)?.takeIf { it.isNotEmpty() } ?: return
+        val eepromKey = readPassword(MemoryArea.EEPROM)?.takeIf { it.isNotEmpty() } ?: return
+        val timing = readTiming() ?: return
+        val checked = booleanArrayOf(true, true)
+        val options = arrayOf(getString(R.string.tab_flash), getString(R.string.tab_eeprom))
+        val choice = AlertDialog.Builder(this)
+            .setTitle(R.string.memory_backup)
+            .setMultiChoiceItems(options, checked) { dialog, index, enabled ->
+                checked[index] = enabled
+                (dialog as AlertDialog).getButton(DialogInterface.BUTTON_POSITIVE).isEnabled = checked.any { it }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .setPositiveButton(R.string.memory_backup_read) { _, _ ->
+                val areas = MemoryArea.entries.filterIndexed { index, _ -> checked[index] }.toSet()
+                requestCamera { startMemoryBackup(timing, flashKey, eepromKey, areas) }
+            }.show()
+        backupDialog = choice
+        choice.setOnDismissListener { backupDialog = null }
+    }
 
     private fun helpScreen() = WebView(this).apply {
         setBackgroundColor(color(R.color.canvas))
@@ -314,7 +426,7 @@ class MainActivity : Activity() {
         toolbar.menu.clear()
         if (target == Screen.FLASH) menu(R.string.settings, R.drawable.ic_settings) { show(Screen.SETTINGS) }
         if (target != Screen.HELP) menu(R.string.help, R.drawable.ic_help) { show(Screen.HELP) }
-        if (target == Screen.FLASH) selection?.let(::describeFile)
+        if (target == Screen.FLASH) pane.selection?.let { describeFile(it, area) }
         refreshControls()
     }
 
@@ -348,12 +460,12 @@ class MainActivity : Activity() {
     }
 
     @Suppress("DEPRECATION")
-    private fun pickHex() {
+    private fun pickHex(memory: MemoryArea) {
         try {
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 type = "*/*"
                 addCategory(Intent.CATEGORY_OPENABLE)
-            }, PICK_HEX)
+            }, if (memory == MemoryArea.FLASH) PICK_HEX else PICK_EEP)
         } catch (_: ActivityNotFoundException) {
             showStatus(R.string.file_picker_unavailable)
         }
@@ -368,7 +480,11 @@ class MainActivity : Activity() {
                 putExtra(Intent.EXTRA_TITLE, filename)
             }, request)
         } catch (_: ActivityNotFoundException) {
-            if (request == EXPORT_BACKUP) backupText = null
+            if (request == EXPORT_BACKUP) panes.getValue(MemoryArea.FLASH).backupText = null
+            if (request == EXPORT_EEPROM_BACKUP) panes.getValue(MemoryArea.EEPROM).backupText = null
+            if (request == EXPORT_FLASH_DELTA) panes.getValue(MemoryArea.FLASH).deltaText = null
+            if (request == EXPORT_EEPROM_DELTA) panes.getValue(MemoryArea.EEPROM).deltaText = null
+            if (request == EXPORT_MEMORY_BACKUP) pendingBackup = null
             showStatus(R.string.file_picker_unavailable)
         }
     }
@@ -378,36 +494,62 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         val uri = data?.data?.takeIf { resultCode == RESULT_OK }
         when (requestCode) {
-            PICK_HEX -> if (uri != null) {
+            PICK_HEX, PICK_EEP -> if (uri != null) {
                 runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-                loadHex(uri)
+                loadHex(uri, if (requestCode == PICK_HEX) MemoryArea.FLASH else MemoryArea.EEPROM)
             }
-            EXPORT_BACKUP -> {
-                val contents = backupText
-                backupText = null
-                if (uri != null && contents != null) saveDocument(uri, contents, R.string.backup_saved)
+            EXPORT_BACKUP, EXPORT_EEPROM_BACKUP -> {
+                val panel = panes.getValue(if (requestCode == EXPORT_BACKUP) MemoryArea.FLASH else MemoryArea.EEPROM)
+                val contents = panel.backupText
+                panel.backupText = null
+                if (uri != null && contents != null) saveDocument(uri, contents, R.string.backup_saved, panel)
             }
-            EXPORT_LOG -> if (uri != null) saveDocument(uri, logLines.joinToString("\n", postfix = "\n"), R.string.log_saved)
+            EXPORT_FLASH_DELTA, EXPORT_EEPROM_DELTA -> {
+                val panel = panes.getValue(if (requestCode == EXPORT_FLASH_DELTA) MemoryArea.FLASH else MemoryArea.EEPROM)
+                val delta = panel.deltaText
+                panel.deltaText = null
+                if (uri != null && delta != null) saveDocument(uri, delta, R.string.delta_saved, panel)
+            }
+            EXPORT_MEMORY_BACKUP -> {
+                val files = pendingBackup
+                pendingBackup = null
+                if (uri != null && files != null) exportMemoryBackup(uri, files)
+            }
+            EXPORT_LOG, EXPORT_EEPROM_LOG -> if (uri != null) {
+                val panel = panes.getValue(if (requestCode == EXPORT_LOG) MemoryArea.FLASH else MemoryArea.EEPROM)
+                saveDocument(uri, panel.logLines.joinToString("\n", postfix = "\n"), R.string.log_saved, panel)
+            }
         }
     }
 
-    private fun loadHex(uri: Uri) {
-        if (worker != null || readingFile) return
-        val recoveryFile = pending
-        readingFile = true
-        selection = null
-        useRecoveryFile = false
-        selectedFile.setText(R.string.file_loading)
-        fileDetails.text = ""
-        previewPageMap(emptyList())
-        progressCount.text = ""
-        timeEstimate.text = ""
+    private fun exportMemoryBackup(uri: Uri, files: Map<String, String>) {
+        val result = try {
+            writeMemoryBackup(checkNotNull(contentResolver.openOutputStream(uri)), files)
+            R.string.memory_backup_saved
+        } catch (_: Exception) {
+            R.string.file_save_error
+        }
+        showStatus(result)
+    }
+
+    private fun loadHex(uri: Uri, memory: MemoryArea) {
+        val panel = panes.getValue(memory)
+        if (worker != null || panel.readingFile) return
+        val isFlash = memory == MemoryArea.FLASH
+        val recoveryFile = isFlash && pending
+        panel.readingFile = true
+        panel.selection = null
+        if (isFlash) {
+            useRecoveryFile = false
+            previewPageMap(emptyList())
+        }
+        panel.selectedFile.setText(R.string.file_loading)
+        panel.fileDetails.text = ""
+        panel.progress.text = ""
+        panel.time.text = ""
         refreshControls()
         Thread({
             val loaded = runCatching {
-                val records = checkNotNull(contentResolver.openInputStream(uri)).bufferedReader().use(IntelHex::parse)
-                val blocks = IntelHex.pageSpans(records, FlashGeometry.indigo17)
-                if (recoveryFile) requireRecoveryPages(blocks, journal.load() ?: throw RecoveryPagesMismatch())
                 val providerName = if (uri.scheme == "content") runCatching {
                     contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
                         if (it.moveToFirst()) it.getString(0) else null
@@ -415,23 +557,32 @@ class MainActivity : Activity() {
                 }.getOrNull() else null
                 val name = (providerName?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment.orEmpty())
                     .substringAfterLast('/').substringAfterLast('\\')
+                val isEepFile = name.endsWith(".eep", ignoreCase = true)
+                if (isFlash && isEepFile) throw InvalidFlashData(R.string.eep_in_flash_tab)
+                if (!isFlash && !isEepFile) throw InvalidFlashData(R.string.eep_extension_required)
+                val records = checkNotNull(contentResolver.openInputStream(uri)).bufferedReader().use(IntelHex::parse)
+                val blocks = if (isFlash) IntelHex.pageSpans(records, FlashGeometry.indigo17)
+                    else records.also { eepromPackets(it) }
+                if (recoveryFile) requireRecoveryPages(blocks, journal.load() ?: throw RecoveryPagesMismatch())
                 Selection(uri, name, blocks)
             }
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
-                readingFile = false
-                selection = loaded.getOrNull()
-                val file = selection
+                panel.readingFile = false
+                val file = loaded.getOrNull()
+                panel.selection = file
                 if (file != null) {
-                    useRecoveryFile = recoveryFile
-                    selectedFile.text = file.name
-                    describeFile(file)
-                    flashStatus.text = ""
-                    previewPageMap(file.blocks)
+                    if (isFlash) {
+                        useRecoveryFile = recoveryFile
+                        previewPageMap(file.blocks)
+                    }
+                    panel.selectedFile.text = file.name
+                    describeFile(file, memory)
+                    panel.status.text = ""
                 } else {
-                    selectedFile.setText(R.string.no_file)
+                    panel.selectedFile.setText(R.string.no_file)
                     val error = loaded.exceptionOrNull()
-                    fileDetails.text = when (error) {
+                    panel.fileDetails.text = when (error) {
                         is MultiplePageSpans -> getString(R.string.file_multiple_spans, flashAddress(error.page))
                         is RecoveryPagesMismatch -> getString(R.string.file_recovery_pages)
                         is LocalizedFailure -> getString(R.string.file_error, getString(error.messageId, *error.messageArgs))
@@ -444,13 +595,13 @@ class MainActivity : Activity() {
     }
 
     private fun startFlash() {
-        val source = if (pending && !useRecoveryFile) null else FlashSource(selection?.blocks ?: return)
+        val source = if (pending && !useRecoveryFile) null else FlashSource(pane.selection?.blocks ?: return)
         clearLog()
         previewPageMap(source?.blocks.orEmpty())
         progressCount.text = ""
         flashStatus.setText(R.string.flash_identify)
         val timing = loadTiming()
-        val key = savedPassword()
+        val key = savedPassword(MemoryArea.FLASH)
         val startedAt = SystemClock.elapsedRealtime()
         operationStartedAt = startedAt
         deadlineMillis = source?.let { startedAt + FlashTiming.previewMillis(it.blocks, timing, key) } ?: 0L
@@ -500,12 +651,13 @@ class MainActivity : Activity() {
     }
 
     private fun startBackup() {
-        val selected = selection ?: return
+        val panel = pane
+        val selected = panel.selection ?: return
         val source = FlashSource(selected.blocks)
         clearLog()
         flashStatus.setText(R.string.flash_identify)
         val timing = loadTiming()
-        val key = savedPassword()
+        val key = savedPassword(MemoryArea.FLASH)
         val startedAt = SystemClock.elapsedRealtime()
         operationStartedAt = startedAt
         deadlineMillis = startedAt + FlashTiming.previewBackupMillis(source, timing, key)
@@ -552,12 +704,173 @@ class MainActivity : Activity() {
             val summary = getString(R.string.backup_summary, formatTime(SystemClock.elapsedRealtime() - startedAt),
                 pages.sumOf { it.data.size }, readFailures)
             post {
-                backupText = hex
+                panel.backupText = hex
                 appendLog(summary)
                 finishEstimate(false)
                 timeEstimate.text = summary
             }
             getString(R.string.backup_ready, pages.size)
+        }
+    }
+
+    private fun startEeprom(write: Boolean) {
+        val panel = pane
+        val selected = panel.selection ?: return
+        clearLog()
+        flashStatus.setText(R.string.eeprom_identify)
+        val timing = loadTiming()
+        val key = savedPassword(MemoryArea.EEPROM)
+        val planned = eepromPackets(selected.blocks)
+        val total = selected.blocks.sumOf { it.data.size }
+        val progress = if (write) R.string.eeprom_write_progress else R.string.eeprom_backup_progress
+        val startedAt = SystemClock.elapsedRealtime()
+        operationStartedAt = startedAt
+        deadlineMillis = startedAt + FlashTiming.previewEepromMillis(planned, timing, key, write)
+        setProgress(0, total, progress)
+        updateCountdown.run()
+        launch(onSuccess = if (write) null else {
+            { createDocument(EXPORT_EEPROM_BACKUP, "application/octet-stream", selected.name.substringBeforeLast('.') + "-restore.eep") }
+        }) {
+            var readFailures = 0
+            var bytes = 0
+            var remaining = 0L
+            val packetTimes = ArrayDeque<Long>()
+            val exchange = CameraBootExchange(applicationContext, timing, onCommand = ::showFlashCommand, onReply = { reply ->
+                if (reply.failedRead) readFailures++
+                log(formatter.format(reply))
+            })
+            val captured = EepromTransfer(GekkoFlashLink(exchange, key, MemoryArea.EEPROM)).run(selected.blocks, write,
+                onPlan = { packets ->
+                    packetTimes.addAll(packets.map { FlashTiming.eepromPacketMillis(it, timing, write) })
+                    remaining = packetTimes.sum()
+                    val left = remaining
+                    post { updateEstimate(left) }
+                },
+                onDone = { packet, confirmedByRead ->
+                    remaining -= packetTimes.removeFirst()
+                    bytes += packet.data.size
+                    val left = remaining
+                    val done = bytes
+                    post {
+                        if (confirmedByRead) appendLog(getString(R.string.flash_confirmed_by_read, packet.data.size,
+                            flashAddress(packet.address)))
+                        setProgress(done, total, progress)
+                        updateEstimate(left)
+                    }
+                },
+                retry = { failure -> awaitPacketRetry(failure, remaining) },
+            )
+            if (Thread.currentThread().isInterrupted) throw InterruptedException()
+            val backup = if (write) null else IntelHex.encode(captured)
+            val summary = getString(if (write) R.string.flash_summary else R.string.backup_summary,
+                formatTime(SystemClock.elapsedRealtime() - startedAt), bytes, readFailures)
+            post {
+                panel.backupText = backup
+                if (write) appendLog(getString(R.string.eeprom_done))
+                appendLog(summary)
+                finishEstimate(false)
+                timeEstimate.text = summary
+            }
+            if (write) getString(R.string.eeprom_done) else getString(R.string.eeprom_backup_ready, bytes)
+        }
+    }
+
+    private fun startCompare() {
+        val memory = area
+        val panel = pane
+        val selected = panel.selection ?: return
+        val isFlash = memory == MemoryArea.FLASH
+        val timing = loadTiming()
+        val key = savedPassword(memory)
+        val source = FlashSource(selected.blocks)
+        val startedAt = SystemClock.elapsedRealtime()
+        operationStartedAt = startedAt
+        deadlineMillis = startedAt + if (isFlash) FlashTiming.previewBackupMillis(source, timing, key)
+            else FlashTiming.previewEepromMillis(eepromPackets(selected.blocks), timing, key, write = false)
+        if (isFlash) previewPageMap(selected.blocks)
+        progressCount.text = ""
+        flashStatus.setText(R.string.compare_working)
+        panel.deltaText = null
+        updateCountdown.run()
+        launch(onSuccess = {
+            if (panel.deltaText != null) {
+                val extension = if (isFlash) ".hex" else ".eep"
+                val request = if (isFlash) EXPORT_FLASH_DELTA else EXPORT_EEPROM_DELTA
+                createDocument(request, "application/octet-stream", selected.name.substringBeforeLast('.') + "-delta" + extension)
+            }
+        }) {
+            val optical = CameraBootExchange(applicationContext, timing, onCommand = ::showFlashCommand, onReply = { reply ->
+                log(formatter.format(reply))
+            })
+            val link = GekkoFlashLink(optical, key, memory)
+            val packetTimes = ArrayDeque<Long>()
+            var remaining = 0L
+            fun startPlan(times: List<Long>) {
+                packetTimes.addAll(times)
+                remaining = times.sum()
+                val left = remaining
+                post { updateEstimate(left) }
+            }
+            fun advance(): Long {
+                remaining -= packetTimes.removeFirst()
+                return remaining
+            }
+            val current = if (isFlash) {
+                var total = 0
+                VerifiedFlash(link, journal).backup(source,
+                    onPlan = { geometry, packets, count ->
+                        total = count
+                        startPlan(packets.map { FlashTiming.estimateReadMillis(it, timing) })
+                        post {
+                            pageMap.showPlan(geometry, packets.map { it.address until it.address + it.count })
+                            setProgress(0, total, R.string.backup_progress)
+                        }
+                    },
+                    onReadStart = { index -> post { pageMap.begin(index) } },
+                    onRead = { index, done ->
+                        val left = advance()
+                        post { pageMap.finish(index); setProgress(done, total, R.string.backup_progress); updateEstimate(left) }
+                    })
+            } else {
+                var done = 0
+                val total = selected.blocks.sumOf { it.data.size }
+                EepromTransfer(link).run(selected.blocks, write = false,
+                    onPlan = { packets ->
+                        startPlan(packets.map { FlashTiming.eepromPacketMillis(it, timing, write = false) })
+                        post { setProgress(0, total, R.string.eeprom_backup_progress) }
+                    },
+                    onDone = { packet, _ ->
+                        done += packet.data.size
+                        val count = done
+                        val left = advance()
+                        post { setProgress(count, total, R.string.eeprom_backup_progress); updateEstimate(left) }
+                    }, retry = { false })
+            }
+            val delta = memoryDelta(selected.blocks, current, memory)
+            val message = if (delta.isEmpty()) getString(R.string.memory_matches)
+                else getString(R.string.delta_ready, delta.size)
+            val hex = if (delta.isNotEmpty()) IntelHex.encode(delta) else null
+            post {
+                panel.deltaText = hex
+                appendLog(message)
+                timeEstimate.text = ""
+            }
+            message
+        }
+    }
+
+    private fun startMemoryBackup(
+        timing: TransmissionSettings, flashKey: String, eepromKey: String, areas: Set<MemoryArea>,
+    ) {
+        pendingBackup = null
+        reportView.setText(R.string.memory_backup_read)
+        launch(onSuccess = { createDocument(EXPORT_MEMORY_BACKUP, "application/zip", "indigo-backup.zip") }) {
+            val optical = CameraBootExchange(applicationContext, timing, onCommand = { command ->
+                formatter.commandStatus(command)?.let { status -> post { reportView.text = status } }
+            })
+            val files = readMemoryBackup(optical, flashKey, eepromKey, areas, journal)
+            post { pendingBackup = files }
+            getString(R.string.memory_backup_ready)
         }
     }
 
@@ -592,7 +905,7 @@ class MainActivity : Activity() {
             if (isFinishing || isDestroyed || !started) {
                 decided.countDown()
             } else {
-                pageMap.pause()
+                if (area == MemoryArea.FLASH) pageMap.pause()
                 timeEstimate.removeCallbacks(updateCountdown)
                 timeEstimate.text = ""
                 flashStatus.text = packetFailureMessage(failure)
@@ -636,7 +949,7 @@ class MainActivity : Activity() {
     }
 
     private fun finishEstimate(failed: Boolean) {
-        pageMap.pause()
+        if (area == MemoryArea.FLASH) pageMap.pause()
         timeEstimate.removeCallbacks(updateCountdown)
         if (failed) timeEstimate.text = ""
         operationStartedAt = null
@@ -657,8 +970,9 @@ class MainActivity : Activity() {
 
     private fun startDiagnostic(mode: Diagnostic) {
         val timing = readTiming() ?: return
-        val storedKey = if (mode == Diagnostic.INFO) "" else readPassword() ?: return
-        val key = storedKey.ifEmpty { LegacyProtocol.stockFlashPassword }
+        val memory = area
+        val storedKey = if (mode == Diagnostic.INFO) "" else readPassword(memory) ?: return
+        val key = storedKey.ifEmpty { memory.stockPassword }
         reportView.setText(when (mode) {
             Diagnostic.TUNE -> R.string.tune_working
             Diagnostic.TEST -> R.string.test_working
@@ -666,8 +980,8 @@ class MainActivity : Activity() {
         })
         launch {
             when (mode) {
-                Diagnostic.TUNE -> runAutotune(timing, key)
-                Diagnostic.TEST -> formatter.linkReport(timing.duration, testUnlock(timing, key))
+                Diagnostic.TUNE -> runAutotune(timing, key, memory)
+                Diagnostic.TEST -> formatter.linkReport(timing.duration, testUnlock(timing, key, memory))
                 Diagnostic.INFO -> {
                     val link = GekkoFlashLink(CameraBootExchange(applicationContext, timing))
                     val info = try {
@@ -681,7 +995,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun runAutotune(timing: TransmissionSettings, key: String): String {
+    private fun runAutotune(timing: TransmissionSettings, key: String, memory: MemoryArea): String {
         val delay = try {
             FlashCalibration.averageNanos(CameraBootExchange(applicationContext, timing).measureExposureDelays())
         } catch (_: NoBootReply) {
@@ -703,12 +1017,12 @@ class MainActivity : Activity() {
             }
         }
         applied.await()
-        val reply = testUnlock(tuned.copy(preparation = 350_000_000), key)
+        val reply = testUnlock(tuned.copy(preparation = 350_000_000), key, memory)
         return formatter.linkReport(tuned.duration, reply, autotune = true, meanExposure = delay)
     }
 
-    private fun testUnlock(timing: TransmissionSettings, key: String): OpticalReply? {
-        val expected = GekkoBootReply(GekkoBootCommand.FLASH_UNLOCK)
+    private fun testUnlock(timing: TransmissionSettings, key: String, memory: MemoryArea): OpticalReply? {
+        val expected = GekkoBootReply(memory.unlock)
         var report: OpticalReply? = null
         val probe = CameraBootExchange(applicationContext, timing, onReply = { report = it })
         try {
@@ -778,32 +1092,45 @@ class MainActivity : Activity() {
     }
 
     private fun refreshPending() {
+        val status = panes.getValue(MemoryArea.FLASH).status
         pending = try {
             journal.load() != null
         } catch (_: Exception) {
-            flashStatus.text = getString(R.string.operation_failed, getString(R.string.flash_invalid_journal))
+            status.text = getString(R.string.operation_failed, getString(R.string.flash_invalid_journal))
             true
         }
-        if (pending && flashStatus.text.isEmpty()) flashStatus.setText(R.string.pending_hint)
+        if (pending && status.text.isEmpty()) status.setText(R.string.pending_hint)
         refreshControls()
     }
 
     private fun refreshControls() {
         val busy = worker != null
+        val flash = area == MemoryArea.FLASH
+        val recovery = flash && pending
+        val controls = pane
+        val ready = !controls.readingFile && controls.selection != null
         exportLog.isEnabled = !busy && logLines.isNotEmpty()
         updateBackCallback(busy || screen != Screen.FLASH)
         toolbar.menu.let { for (i in 0 until it.size()) it.getItem(i).isEnabled = !busy }
-        picker.isEnabled = !busy && !readingFile
-        picker.setText(if (pending) R.string.pick_recovery_hex else R.string.pick_hex)
-        backup.isEnabled = !busy && !readingFile && !pending && selection != null
-        write.isEnabled = busy || !readingFile && (pending || selection != null)
-        write.setText(when {
+        tabs.values.forEach { it.isEnabled = !busy }
+        controls.picker.isEnabled = !busy && !controls.readingFile
+        controls.picker.setText(when {
+            recovery -> R.string.pick_recovery_hex
+            flash -> R.string.pick_hex
+            else -> R.string.pick_eep
+        })
+        controls.backup.isEnabled = !busy && !recovery && ready
+        controls.compare.isEnabled = !busy && ready
+        controls.write.isEnabled = busy || !controls.readingFile && (recovery || ready)
+        controls.write.setText(when {
             busy -> R.string.cancel
-            pending && useRecoveryFile -> R.string.restore_flash
-            pending -> R.string.resume_flash
+            recovery && useRecoveryFile -> R.string.restore_flash
+            recovery -> R.string.resume_flash
             else -> R.string.start_flash
         })
-        listOf(duration, correction, preparation, password, save, tune, test, info).forEach { it.isEnabled = !busy }
+        listOf(duration, correction, preparation, password, eepromPassword, save, tune, test, info)
+            .forEach { it.isEnabled = !busy }
+        fullBackup.isEnabled = !busy
         stopTest.visibility = if (busy) View.VISIBLE else View.GONE
     }
 
@@ -816,17 +1143,18 @@ class MainActivity : Activity() {
     }
 
     private fun renderLog() {
-        val previousPosition = logScroll.scrollY
-        val atEnd = !logScroll.canScrollVertically(1)
-        logView.text = logLines.joinToString("\n\n")
-        if (atEnd) logView.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
+        val panel = pane
+        val previousPosition = panel.logScroll.scrollY
+        val atEnd = !panel.logScroll.canScrollVertically(1)
+        panel.logView.text = panel.logLines.joinToString("\n\n")
+        if (atEnd) panel.logView.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
             override fun onLayoutChange(
                 view: View, left: Int, top: Int, right: Int, bottom: Int,
                 oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int,
             ) {
                 view.removeOnLayoutChangeListener(this)
-                if (logScroll.scrollY == previousPosition) {
-                    logScroll.scrollTo(0, (logView.height - logScroll.height).coerceAtLeast(0))
+                if (panel.logScroll.scrollY == previousPosition) {
+                    panel.logScroll.scrollTo(0, (panel.logView.height - panel.logScroll.height).coerceAtLeast(0))
                 }
             }
         })
@@ -840,19 +1168,27 @@ class MainActivity : Activity() {
         renderLog()
     }
 
-    private fun saveDocument(uri: Uri, contents: String, result: Int) {
+    private fun saveDocument(uri: Uri, contents: String, result: Int, panel: MemoryPane) {
         try {
             checkNotNull(contentResolver.openOutputStream(uri)).bufferedWriter().use { it.write(contents) }
-            flashStatus.setText(result)
+            panel.status.setText(result)
         } catch (_: Exception) {
-            flashStatus.setText(R.string.file_save_error)
+            panel.status.setText(R.string.file_save_error)
         }
     }
 
-    private fun describeFile(file: Selection) {
-        val estimate = FlashTiming.previewMillis(file.blocks, loadTiming(), savedPassword())
-        fileDetails.text = getString(R.string.file_checked, file.blocks.size, file.blocks.sumOf { it.data.size },
-            formatTime(estimate))
+    private fun describeFile(file: Selection, memory: MemoryArea) {
+        val timing = loadTiming()
+        val key = savedPassword(memory)
+        val details = if (memory == MemoryArea.FLASH) {
+            getString(R.string.file_checked, file.blocks.size, file.blocks.sumOf { it.data.size },
+                formatTime(FlashTiming.previewMillis(file.blocks, timing, key)))
+        } else {
+            val packets = eepromPackets(file.blocks)
+            getString(R.string.eeprom_file_checked, packets.size, file.blocks.sumOf { it.data.size },
+                formatTime(FlashTiming.previewEepromMillis(packets, timing, key, write = true)))
+        }
+        panes.getValue(memory).fileDetails.text = details
     }
 
     private fun copyLog() {
@@ -863,17 +1199,21 @@ class MainActivity : Activity() {
 
     private fun loadTiming() = TransmissionSettings(prefs.getLong("bit", 50_000_000),
         prefs.getLong("correction", 0), prefs.getLong("preparation", 1_000_000_000))
-    private fun saveTiming(timing: TransmissionSettings, key: String) {
+    private fun saveTiming(timing: TransmissionSettings, flashKey: String, eepromKey: String) {
         prefs.edit().putLong("bit", timing.duration).putLong("correction", timing.correction)
-            .putLong("preparation", timing.preparation).putString("flashPassword", key).apply()
+            .putLong("preparation", timing.preparation).putString("flashPassword", flashKey)
+            .putString("eepromPassword", eepromKey).apply()
     }
-    private fun savedPassword() = prefs.getString("flashPassword", "").orEmpty().ifEmpty { LegacyProtocol.stockFlashPassword }
-    private fun readPassword(): String? = password.text.toString().also { key ->
-        if (key.length > 29 || key.any { it !in ' '..'~' }) {
-            Toast.makeText(this, R.string.flash_password_invalid, Toast.LENGTH_LONG).show()
-            return null
+    private fun savedPassword(memory: MemoryArea): String = prefs.getString(
+        if (memory == MemoryArea.FLASH) "flashPassword" else "eepromPassword", "").orEmpty().ifEmpty { memory.stockPassword }
+    private fun readPassword(memory: MemoryArea): String? =
+        (if (memory == MemoryArea.FLASH) password else eepromPassword).text.toString().also { key ->
+            if (key.length > 29 || key.any { it !in ' '..'~' }) {
+                val message = if (memory == MemoryArea.FLASH) R.string.flash_password_invalid else R.string.eeprom_password_invalid
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                return null
+            }
         }
-    }
     private fun readTiming(): TransmissionSettings? = try {
         TransmissionSettings.parse(duration.text.toString(), correction.text.toString(), preparation.text.toString()).also {
             require(it.duration in FlashCalibration.supportedDuration)
@@ -889,9 +1229,17 @@ class MainActivity : Activity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        selection?.let { outState.putString("hexUri", it.uri.toString()) }
+        panes.getValue(MemoryArea.FLASH).selection?.let { outState.putString("hexUri", it.uri.toString()) }
+        panes.getValue(MemoryArea.EEPROM).selection?.let { outState.putString("eepUri", it.uri.toString()) }
+        outState.putBoolean("eepromTab", area == MemoryArea.EEPROM)
         outState.putBoolean("recoveryFile", useRecoveryFile)
-        outState.putString("backupHex", backupText)
+        outState.putString("backupHex", panes.getValue(MemoryArea.FLASH).backupText)
+        outState.putString("backupEep", panes.getValue(MemoryArea.EEPROM).backupText)
+        outState.putString("deltaHex", panes.getValue(MemoryArea.FLASH).deltaText)
+        outState.putString("deltaEep", panes.getValue(MemoryArea.EEPROM).deltaText)
+        pendingBackup?.let { files ->
+            outState.putBundle("memoryBackup", Bundle().apply { files.forEach { (name, text) -> putString(name, text) } })
+        }
         super.onSaveInstanceState(outState)
     }
 
@@ -903,6 +1251,7 @@ class MainActivity : Activity() {
     override fun onStop() {
         started = false
         worker?.interrupt()
+        backupDialog?.dismiss()
         retryDialog?.dismiss()
         timeEstimate.removeCallbacks(updateCountdown)
         super.onStop()
@@ -997,6 +1346,14 @@ class MainActivity : Activity() {
         const val EXPORT_BACKUP = 2
         const val EXPORT_LOG = 3
         const val CAMERA_PERMISSION = 4
+        const val PICK_EEP = 6
+        const val EXPORT_EEPROM_BACKUP = 7
+        const val EXPORT_EEPROM_LOG = 8
+        const val EXPORT_FLASH_DELTA = 9
+        const val EXPORT_EEPROM_DELTA = 10
+        const val EXPORT_MEMORY_BACKUP = 11
         val transportBusy = AtomicBoolean()
     }
 }
+
+private val MemoryArea.logName get() = if (this == MemoryArea.FLASH) "indigo-flash.log" else "indigo-eeprom.log"

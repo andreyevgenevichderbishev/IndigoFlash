@@ -17,6 +17,8 @@
         <li><a href="#hex">Supported Intel HEX format</a></li>
         <li><a href="#write">Write to the flashlight</a></li>
         <li><a href="#recovery">Create a recovery patch</a></li>
+        <li><a href="#eeprom">Read and write EEPROM</a></li>
+        <li><a href="#memory-backup">Compare and back up memory</a></li>
         <li><a href="#protocol">Optical protocol and boot vectors</a></li>
       </ol>
     </nav>
@@ -85,11 +87,27 @@
       <a class="back" href="#contents">Back to contents</a>
     </section>
 
+    <section id="eeprom">
+      <h2>Read and write EEPROM</h2>
+      <p>In the EEPROM tab, choose a text <code>.eep</code> file in Intel HEX format. Indigo 1.7 accepts addresses <code>0x0000–0x00FF</code>, including single bytes.</p>
+      <p>Create recovery patch reads the ranges listed in the file and saves them to a new <code>.eep</code>. Write to the flashlight writes those ranges. If a write reply is lost, the app reads the bytes back and offers to retry if they differ or the read fails.</p>
+      <p>Enter a custom EEPROM password in Settings and tap Save. Leave the field blank to use the stock EEPROM password. Link tests use the password for the selected tab.</p>
+      <a class="back" href="#contents">Back to contents</a>
+    </section>
+
+    <section id="memory-backup">
+      <h2>Compare and back up memory</h2>
+      <p>Choose a file in the Flash or EEPROM tab and tap Compare. If the bytes match, the app logs the result. If they differ, the app offers to save a delta patch with the values from the selected file.</p>
+      <p>Enter both passwords in Settings and tap Backup. Select the memory areas to include. After unlocking both areas, the app reads the selected memory and saves a ZIP with <code>indigo-flash.hex</code>, <code>indigo-eeprom.eep</code>, or both. The Flash HEX contains the application area with its reset jump reconstructed in the file.</p>
+      <a class="back" href="#contents">Back to contents</a>
+    </section>
+
     <section id="protocol">
       <h2>Optical protocol and boot vectors</h2>
       <p>A frame has one start bit, eight data bits in least-significant-bit order, and two stop bits. Light represents zero. A command contains a sync byte and an 8-bit checksum. Flash byte addresses are sent low byte first. The decoder validates the reply checksum and can recover the first byte from the expected command.</p>
       <ul>
         <li><code>01 / 81</code> — unlock Flash</li>
+        <li><code>00 / 80</code>, <code>02 / 82</code>, <code>04 / 84</code> — unlock, read and write EEPROM</li>
         <li><code>03 / 83</code> — read Flash, with address and data in the reply</li>
         <li><code>05 / 85</code> — write Flash, returning the number of verified bytes</li>
         <li><code>06 / 86</code> — bootloader descriptor</li>
