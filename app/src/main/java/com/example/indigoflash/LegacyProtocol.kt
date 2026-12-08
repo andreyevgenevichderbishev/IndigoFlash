@@ -3,9 +3,15 @@ package com.example.indigoflash
 internal object LegacyProtocol {
     const val stockFlashPassword = "gekko_3sT7Njtv4mk"
 
-    fun flashUnlockMessage(password: String = stockFlashPassword): String {
+    const val stockEepromPassword = "GekkoEE4k"
+
+    fun flashUnlockMessage(password: String = stockFlashPassword): String = unlockMessage(1, password)
+
+    fun eepromUnlockMessage(password: String = stockEepromPassword): String = unlockMessage(0, password)
+
+    private fun unlockMessage(command: Byte, password: String): String {
         require(password.length in 1..29 && password.all { it in ' '..'~' })
-        return flashMessage(byteArrayOf(0, 1) + password.toByteArray(Charsets.US_ASCII))
+        return flashMessage(byteArrayOf(0, command) + password.toByteArray(Charsets.US_ASCII))
     }
 
     fun flashMessage(payload: ByteArray): String {

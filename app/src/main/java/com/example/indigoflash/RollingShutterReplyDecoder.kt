@@ -323,7 +323,7 @@ internal object RollingShutterReplyDecoder {
                     confidence += abs(score)
                 }
                 bytes += value
-                if (length > 3 && index == 2 && reply.command == GekkoBootCommand.FLASH_READ &&
+                if (length > 3 && index == 2 && reply.command.isRead &&
                     !reply.matchesReadAddress(bytes[1], value)) return null
             }
             val end = byteStart + 11 * period

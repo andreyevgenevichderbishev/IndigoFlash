@@ -24,16 +24,24 @@ internal object FlashTiming {
         openingMillis(openCommands, timing, password) +
             planBackupReads(source, FlashGeometry.indigo17).sumOf { estimateReadMillis(it, timing) }
 
-    fun estimateMillis(packet: FlashWritePacket, timing: TransmissionSettings): Long {
+    fun estimateMillis(packet: FlashWritePacket, timing: TransmissionSettings, area: MemoryArea = MemoryArea.FLASH): Long {
         val count = packet.data.size
-        val write = GekkoBootReply(GekkoBootCommand.FLASH_WRITE, packet.address, count)
+        val write = GekkoBootReply(area.write, packet.address, count)
         var nanos = exchangeNanos(write, write.request(packet.data), timing)
         if (packet.readBack) {
-            val read = GekkoBootReply(GekkoBootCommand.FLASH_READ, packet.address, count)
+            val read = GekkoBootReply(area.read, packet.address, count)
             nanos += exchangeNanos(read, read.request(), timing)
         }
         return (nanos + 999_999) / 1_000_000
     }
+
+    fun eepromPacketMillis(packet: FlashBlock, timing: TransmissionSettings, write: Boolean): Long =
+        if (write) estimateMillis(FlashWritePacket(packet.address, packet.data, false), timing, MemoryArea.EEPROM)
+        else estimateReadMillis(GekkoBootReply(GekkoBootCommand.EEPROM_READ, packet.address, packet.data.size), timing)
+
+    fun previewEepromMillis(packets: List<FlashBlock>, timing: TransmissionSettings, password: String, write: Boolean): Long =
+        openingMillis(listOf(GekkoBootReply(GekkoBootCommand.EEPROM_UNLOCK)) + openCommands.drop(1), timing, password) +
+            packets.sumOf { eepromPacketMillis(it, timing, write) }
 
     fun previewMillis(spans: List<FlashBlock>, timing: TransmissionSettings, password: String): Long {
         val geometry = FlashGeometry.indigo17

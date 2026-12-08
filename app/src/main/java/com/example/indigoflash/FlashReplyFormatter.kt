@@ -8,9 +8,12 @@ internal fun flashAddress(address: Int) = String.format(Locale.ROOT, "0x%04X", a
 internal class FlashReplyFormatter(private val context: Context) {
     fun commandStatus(reply: GekkoBootReply): String? = when (reply.command) {
         GekkoBootCommand.FLASH_UNLOCK -> s(R.string.flash_identify)
+        GekkoBootCommand.EEPROM_UNLOCK -> s(R.string.eeprom_identify)
         GekkoBootCommand.BOOT_INFO -> s(R.string.flash_query_boot)
         GekkoBootCommand.MCU_INFO -> s(R.string.flash_query_mcu)
         GekkoBootCommand.FLASH_READ -> s(R.string.flash_read_at, reply.count, flashAddress(reply.address))
+        GekkoBootCommand.EEPROM_READ -> s(R.string.eeprom_read_at, reply.count, flashAddress(reply.address))
+        GekkoBootCommand.EEPROM_WRITE -> s(R.string.eeprom_write_at, reply.count, flashAddress(reply.address))
         GekkoBootCommand.FLASH_WRITE -> null
     }
 
@@ -63,7 +66,7 @@ internal class FlashReplyFormatter(private val context: Context) {
             else -> R.string.info_unknown
         }
         return listOf(
-            s(R.string.info_chip, signature, g.flashSize, boot[15] or (boot[16] shl 8)),
+            s(R.string.info_chip, signature, g.flashSize, info.eepromSize),
             s(R.string.info_loader, version, g.pageSize, g.bufferSize, boot[12]),
             s(R.string.info_addresses, flashAddress(g.headerAddress), flashAddress(g.bootAddress)),
             s(R.string.info_fuses, hex(listOf(low)), hex(listOf(high)), hex(listOf(extended)), hex(listOf(lock))),
@@ -82,9 +85,10 @@ internal class FlashReplyFormatter(private val context: Context) {
         val bytes = report.capture.bytes
         return when (expected.command) {
             GekkoBootCommand.FLASH_UNLOCK -> s(if (bytes[1] == 0x55) R.string.frame_unlock else R.string.frame_unlock_refused)
-            GekkoBootCommand.FLASH_READ -> if (bytes.size == 3) s(R.string.frame_refused, flashAddress(expected.address))
+            GekkoBootCommand.EEPROM_UNLOCK -> s(if (bytes[1] == 0x55) R.string.frame_eeprom_unlock else R.string.frame_unlock_refused)
+            GekkoBootCommand.FLASH_READ, GekkoBootCommand.EEPROM_READ -> if (bytes.size == 3) s(R.string.frame_refused, flashAddress(expected.address))
                 else s(R.string.frame_read, bytes.size - 4, flashAddress(expected.address))
-            GekkoBootCommand.FLASH_WRITE -> if (bytes[1] == 0) s(R.string.frame_refused, flashAddress(expected.address))
+            GekkoBootCommand.FLASH_WRITE, GekkoBootCommand.EEPROM_WRITE -> if (bytes[1] == 0) s(R.string.frame_refused, flashAddress(expected.address))
                 else s(R.string.frame_write, bytes[1], flashAddress(expected.address))
             GekkoBootCommand.BOOT_INFO -> s(R.string.frame_boot_read)
             GekkoBootCommand.MCU_INFO -> s(R.string.frame_mcu_read)

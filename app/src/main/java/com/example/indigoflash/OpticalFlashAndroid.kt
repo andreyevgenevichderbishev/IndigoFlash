@@ -19,7 +19,7 @@ internal data class OpticalReply(
     val details: OpticalCaptureDetails? = null,
 ) {
     val valid get() = error == null && capture.decode?.conflict != true && expected.accepts(capture.bytes)
-    val failedRead get() = expected.command == GekkoBootCommand.FLASH_READ && (!valid || capture.bytes.size != expected.count + 4)
+    val failedRead get() = expected.command.isRead && (!valid || capture.bytes.size != expected.count + 4)
 }
 
 internal class CameraBootExchange(

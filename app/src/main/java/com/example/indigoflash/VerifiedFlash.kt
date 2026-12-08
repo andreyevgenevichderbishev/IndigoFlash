@@ -79,14 +79,15 @@ internal class VerifiedFlash(
         onPlan: (FlashGeometry, List<GekkoBootReply>, Int) -> Unit = { _, _, _ -> },
         onReadStart: (Int) -> Unit = {},
         onRead: (Int, Int) -> Unit = { _, _ -> },
+        geometry: FlashGeometry = link.connect(),
     ): List<FlashBlock> {
-        val geometry = link.connect()
         val size = geometry.pageSize
         val plan = planBackupReads(source, geometry)
         onPlan(geometry, plan, plan.sumOf { it.count / size })
         val captured = mutableListOf<FlashBlock>()
         var resetVector: Int? = null
         for ((index, packet) in plan.withIndex()) {
+            if (Thread.currentThread().isInterrupted) throw InterruptedException()
             onReadStart(index)
             val data = read(packet.address, packet.count)
             if (packet.count == 2) {
@@ -166,7 +167,7 @@ internal class VerifiedFlash(
                 progress(stage)
                 progress(Step.PacketStarted(index))
                 try {
-                    if (writePacket(packet)) progress(Step.ConfirmedByRead(packet.address, packet.data.size))
+                    if (link.writeVerified(packet)) progress(Step.ConfirmedByRead(packet.address, packet.data.size))
                     break
                 } catch (error: FlashPacketFailure) {
                     if (!retry(error)) throw error
@@ -225,34 +226,7 @@ internal class VerifiedFlash(
         return FlashRecovery(geometry, bootPrefix, finalHeader, final.values.sortedBy { it.address }, second)
     }
 
-    private fun read(address: Int, count: Int): ByteArray {
-        try {
-            if (count <= 128) return link.read(address, count)
-        } catch (error: NoBootReply) {
-            if (count <= 16) throw error
-        }
-        val half = count / 2
-        return read(address, half) + read(address + half, count - half)
-    }
-
-    private fun writePacket(packet: FlashWritePacket): Boolean {
-        val (address, data, readBack) = packet
-        val acknowledged = try {
-            link.write(address, data)
-        } catch (_: NoBootReply) {
-            false
-        }
-        if (acknowledged && !readBack) return false
-        val actual = try {
-            read(address, data.size)
-        } catch (error: NoBootReply) {
-            throw FlashPacketFailure(address, unreadable = true, cause = error)
-        } catch (error: FlashReadRejected) {
-            throw FlashPacketFailure(address, unreadable = true, cause = error)
-        }
-        if (!actual.contentEquals(data)) throw FlashPacketFailure(address, unreadable = false)
-        return !acknowledged
-    }
+    private fun read(address: Int, count: Int) = link.readReliable(address, count)
 
     private fun rjmp(from: Int, to: Int): Int {
         val displacement = (to - from) / 2 - 1
@@ -266,4 +240,33 @@ internal class VerifiedFlash(
         this[offset] = value.toByte()
         this[offset + 1] = (value ushr 8).toByte()
     }
+}
+
+internal fun GekkoFlashLink.readReliable(address: Int, count: Int): ByteArray {
+    try {
+        if (count <= 128) return read(address, count)
+    } catch (error: NoBootReply) {
+        if (count <= 16) throw error
+    }
+    val half = count / 2
+    return readReliable(address, half) + readReliable(address + half, count - half)
+}
+
+internal fun GekkoFlashLink.writeVerified(packet: FlashWritePacket): Boolean {
+    val (address, data, readBack) = packet
+    val acknowledged = try {
+        write(address, data)
+    } catch (_: NoBootReply) {
+        false
+    }
+    if (acknowledged && !readBack) return false
+    val actual = try {
+        readReliable(address, data.size)
+    } catch (error: NoBootReply) {
+        throw FlashPacketFailure(address, unreadable = true, cause = error)
+    } catch (error: FlashReadRejected) {
+        throw FlashPacketFailure(address, unreadable = true, cause = error)
+    }
+    if (!actual.contentEquals(data)) throw FlashPacketFailure(address, unreadable = false)
+    return !acknowledged
 }
