@@ -19,7 +19,7 @@
         <li><a href="#recovery">Create a recovery patch</a></li>
         <li><a href="#eeprom">Read and write EEPROM</a></li>
         <li><a href="#memory-backup">Compare and back up memory</a></li>
-        <li><a href="#protocol">Optical protocol and boot vectors</a></li>
+        <li><a href="#protocol">Flash and EEPROM optical protocol</a></li>
       </ol>
     </nav>
 
@@ -106,17 +106,23 @@
     </section>
 
     <section id="protocol">
-      <h2>Optical protocol and boot vectors</h2>
-      <p>A frame has one start bit, eight data bits in least-significant-bit order, and two stop bits. Light represents zero. A command contains a sync byte and an 8-bit checksum. Flash byte addresses are sent low byte first. The decoder validates the reply checksum and can recover the first byte from the expected command.</p>
+      <h2>Flash and EEPROM optical protocol</h2>
+      <p>Each byte is sent with one start bit, eight data bits least significant bit first, and two stop bits. Light represents zero. A request starts with the sync byte <code>00</code>, followed by the command code and its parameters. Requests and replies end with an 8-bit checksum. Flash and EEPROM use two-byte addresses, sent low byte first.</p>
+      <h3>Bootloader commands</h3>
+      <p>Each line shows the request code and reply code in hexadecimal.</p>
       <ul>
-        <li><code>01 / 81</code> — unlock Flash</li>
-        <li><code>00 / 80</code>, <code>02 / 82</code>, <code>04 / 84</code> — unlock, read and write EEPROM</li>
-        <li><code>03 / 83</code> — read Flash, with address and data in the reply</li>
-        <li><code>05 / 85</code> — write Flash, returning the number of verified bytes</li>
-        <li><code>06 / 86</code> — bootloader descriptor</li>
-        <li><code>07 / 87</code> — MCU signature and fuses</li>
+        <li><code>00 → 80</code> — unlock EEPROM. The request carries the EEPROM password, and the reply confirms or rejects the unlock.</li>
+        <li><code>01 → 81</code> — unlock Flash. The request carries the Flash password, and the reply confirms or rejects the unlock.</li>
+        <li><code>02 → 82</code> — read EEPROM. The request specifies the address and byte count, and a successful reply returns the address and data.</li>
+        <li><code>03 → 83</code> — read Flash. The request specifies the address and byte count, and a successful reply returns the address and data.</li>
+        <li><code>04 → 84</code> — write EEPROM. The request carries the address and data, and the reply reports the number of bytes written and verified.</li>
+        <li><code>05 → 85</code> — write Flash. The request carries the address and data, and the reply reports the number of bytes written and verified.</li>
+        <li><code>06 → 86</code> — bootloader parameters. The reply includes the version, Flash page and buffer sizes, header address, and EEPROM size.</li>
+        <li><code>07 → 87</code> — microcontroller parameters. The reply contains the device signature, fuse bytes, and lock bits.</li>
       </ul>
-      <p>The bootloader header is at <code>0x0C80</code>, and the bootloader code starts at <code>0x0CC0</code>. The app disables firmware startup in the header before writing. When writing page zero, it puts a fallback jump on the second page and then restores that page. The firmware entry point, expressed as a word address, returns to the header after verification.</p>
+      <h3>Flash boot vectors</h3>
+      <p>On Indigo 1.7, the reset vector at <code>0x0000</code> jumps to the bootloader at <code>0x0CC0</code>. The bootloader header begins at <code>0x0C80</code>. Its bytes at <code>0x0C82–0x0C83</code> hold the firmware entry point as a word address, low byte first.</p>
+      <p>Before updating Flash, the app disables firmware startup in the header. If page zero needs to be written, the app first places a fallback jump at the beginning of the second page and restores that page after writing. The entry point is restored in the header after verification. EEPROM reads and writes use dedicated bootloader commands.</p>
       <a class="back" href="#contents">Back to contents</a>
     </section>
   </main>
