@@ -12,19 +12,189 @@ class VerifiedFlashTest {
     private val page = 64
     private val boot = header + page
 
+    @Test fun vkpPreflightClassifiesCurrentBytesInEitherDirection() {
+        val lamp = Lamp()
+        val link = GekkoFlashLink(lamp)
+        val geometry = link.connect()
+        val patch = VkpFile.parse("; Author: Test\n; Firmware: Indigo 1.7\n0084: 63 AA\n00C6: 63 BB")
+        val pages = patch.pages(geometry)
+        assertEquals("Author: Test\nFirmware: Indigo 1.7", patch.header)
+        assertEquals(VkpState.INSTALLABLE, vkpState(pages, readVkp(link, geometry, pages)))
+        assertEquals(emptyList<Pair<Int, Int>>(), lamp.writes)
+
+        lamp.flash[0x84] = 0x11
+        assertEquals(VkpState.DIFFERENT, vkpState(pages, readVkp(link, geometry, pages)))
+        lamp.commands.clear()
+        VerifiedFlash(link, Journal()).run(FlashSource(pages.map { it.packet(rollback = false) }), geometry)
+        assertTrueNoVkpDataReads(lamp, pages)
+        assertEquals(0xaa.toByte(), lamp.flash[0x84])
+        assertEquals(0xbb.toByte(), lamp.flash[0xc6])
+        assertEquals(VkpState.INSTALLED, vkpState(pages, readVkp(link, geometry, pages)))
+
+        lamp.flash[0xc6] = 0x22
+        lamp.commands.clear()
+        VerifiedFlash(link, Journal()).run(FlashSource(pages.map { it.packet(rollback = true) }), geometry)
+        assertTrueNoVkpDataReads(lamp, pages)
+        assertEquals(VkpState.INSTALLABLE, vkpState(pages, readVkp(link, geometry, pages)))
+    }
+
+    private fun assertTrueNoVkpDataReads(lamp: Lamp, pages: List<VkpChange>) {
+        assertEquals(emptyList<GekkoBootReply>(), lamp.commands.filter { command ->
+            command.command == GekkoBootCommand.FLASH_READ && pages.any {
+                command.address < it.end && it.address < command.address + command.count
+            }
+        })
+    }
+
+    @Test fun vkpHandlesOffsetsBlankOldBytesResetAndRejectsASecondLineOnTheSamePage() {
+        val lamp = Lamp()
+        val link = GekkoFlashLink(lamp)
+        val geometry = link.connect()
+        val patch = VkpFile.parse("""
+            ; Test
+            +80
+            #pragma enable old_equal_ff
+            003F: 0102 ; straddles two pages
+            #pragma disable old_equal_ff
+            +0
+            0000: 8BC0 8CC0
+        """.trimIndent())
+        val pages = patch.pages(geometry)
+        assertEquals(listOf(0, 0xbf, 0xc0), pages.map { it.address })
+        assertArrayEquals(byteArrayOf(-1, -1), patch.changes.last().old)
+        lamp.flash[0xbf] = -1
+        lamp.flash[0xc0] = -1
+        assertEquals(VkpState.INSTALLABLE, vkpState(pages, readVkp(link, geometry, pages)))
+        VerifiedFlash(link, Journal()).run(FlashSource(pages.map { it.packet(rollback = false) }), geometry)
+        assertEquals(VkpState.INSTALLED, vkpState(pages, readVkp(link, geometry, pages)))
+        assertEquals(0xc65f, lamp.word(0))
+        assertEquals(0x8d, lamp.word(header + 2))
+        assertThrows(InvalidFlashData::class.java) { VkpFile.parse("0100: 0102 ABCD\n0101: 02 CD").pages(geometry) }
+        assertThrows(InvalidFlashData::class.java) { VkpFile.parse("0100: 01 AA02") }
+        assertThrows(InvalidFlashData::class.java) { VkpFile.parse("0C80: 01 AA").pages(geometry) }
+        assertThrows(InvalidFlashData::class.java) { VkpFile.parse("0001: 01 AA").pages(geometry) }
+        val samePage = assertThrows(InvalidFlashData::class.java) {
+            VkpFile.parse("0100: 01 AA\n0101: 02 BB").pages(geometry)
+        }
+        assertEquals(R.string.vkp_one_change_per_page, samePage.messageId)
+        val crossing = assertThrows(InvalidFlashData::class.java) {
+            VkpFile.parse("013F: 0102 AABB\n0146: 04 CC").pages(geometry)
+        }
+        assertEquals(R.string.vkp_one_change_per_page, crossing.messageId)
+    }
+
+    @Test fun mixedVkpReadsBothAreasAndCapturesAReversibleMismatchPatch() {
+        val lamp = Lamp()
+        val flash = GekkoFlashLink(lamp)
+        val eeprom = GekkoFlashLink(lamp, area = MemoryArea.EEPROM)
+        val info = flash.connectDevice()
+        eeprom.unlock()
+        val geometry = info.geometry
+        val patch = VkpFile.parse("""
+            ; Combined example
+            ; Memory: Flash
+            0084: 63 AA
+            ; Memory: EEPROM
+            0084: 37 BB
+            0086: 37 CC
+        """.trimIndent())
+        val pages = patch.pages(geometry)
+        val ranges = patch.eeprom()
+        assertEquals(listOf(0x84), pages.map { it.address })
+        assertEquals(listOf(0x84, 0x86), ranges.map { it.address })
+        assertEquals(VkpState.INSTALLABLE, vkpState(pages + ranges,
+            readVkp(flash, geometry, pages) + readVkp(eeprom, geometry, ranges)))
+
+        lamp.flash[0x84] = 0x12
+        lamp.eeprom[0x86] = 0x21
+        val fromFlash = readVkp(flash, geometry, pages)
+        val fromEeprom = readVkp(eeprom, geometry, ranges)
+        assertEquals(VkpState.DIFFERENT, vkpState(pages + ranges, fromFlash + fromEeprom))
+        assertEquals(emptyList<Pair<Int, Int>>(), lamp.writes)
+        val recovery = memoryDelta(pages.map { it.packet(false) }, fromFlash, MemoryArea.FLASH).vkpRecovery(MemoryArea.FLASH) +
+            memoryDelta(ranges.map { it.packet(false) }, fromEeprom, MemoryArea.EEPROM).vkpRecovery(MemoryArea.EEPROM)
+        val reopened = VkpFile.parse(VkpFile.encode("Recovery", recovery))
+        val recoveryFlash = reopened.pages(geometry)
+        val recoveryEeprom = reopened.eeprom()
+        assertEquals(VkpState.INSTALLED, vkpState(recoveryFlash + recoveryEeprom, fromFlash + fromEeprom))
+        VerifiedFlash(flash, Journal()).run(FlashSource(recoveryFlash.map { it.packet(true) }), geometry)
+        EepromTransfer(eeprom).run(recoveryEeprom.map { it.packet(true) }, write = true, {}, { _, _ -> }, { false }, info)
+        assertEquals(VkpState.INSTALLABLE, vkpState(recoveryFlash + recoveryEeprom,
+            readVkp(flash, geometry, recoveryFlash) + readVkp(eeprom, geometry, recoveryEeprom)))
+        VerifiedFlash(flash, Journal()).run(FlashSource(recoveryFlash.map { it.packet(false) }), geometry)
+        EepromTransfer(eeprom).run(recoveryEeprom.map { it.packet(false) }, write = true, {}, { _, _ -> }, { false }, info)
+        assertEquals(0x12.toByte(), lamp.flash[0x84])
+        assertEquals(0x21.toByte(), lamp.eeprom[0x86])
+        assertThrows(InvalidFlashData::class.java) {
+            VkpFile.parse("; Memory: EEPROM\n0080: 3132 AABB\n0081: 32 CC").eeprom()
+        }
+        assertThrows(InvalidFlashData::class.java) {
+            VkpFile.parse("; Memory: EEPROM\n0100: 01 AA").eeprom()
+        }
+    }
+
+    @Test fun manualTransferOnlySendsUnlockAndOnePageOrPacketAtATime() {
+        val pages = VkpFile.parse("00C0: 63 BB\n0084: 63 AA").pages(FlashGeometry.indigo17)
+        val lamp = Lamp(directWrites = true)
+        val commands = mutableListOf<GekkoBootReply>()
+        val transmit: (GekkoBootReply, String) -> Unit = { reply, request ->
+            commands += reply
+            lamp.exchange(request, reply)
+        }
+        val decisions = ArrayDeque(listOf(true, false, true, true))
+        val flash = manualPackets(pages.map { it.packet(rollback = false) }, MemoryArea.FLASH)
+        ManualTransfer(MemoryArea.FLASH, LegacyProtocol.stockFlashPassword, transmit) { decisions.removeFirst() }.run(flash)
+        assertEquals(listOf(GekkoBootCommand.FLASH_UNLOCK, GekkoBootCommand.FLASH_WRITE,
+            GekkoBootCommand.FLASH_WRITE, GekkoBootCommand.FLASH_WRITE), commands.map { it.command })
+        assertEquals(listOf(0x84, 0x84, 0xc0), commands.drop(1).map { it.address })
+        assertEquals(0xaa.toByte(), lamp.flash[0x84])
+        assertEquals(0xbb.toByte(), lamp.flash[0xc0])
+
+        commands.clear()
+        val rollback = manualPackets(pages.map { it.packet(rollback = true) }, MemoryArea.FLASH)
+        assertThrows(InterruptedException::class.java) {
+            ManualTransfer(MemoryArea.FLASH, LegacyProtocol.stockFlashPassword, transmit) { step ->
+                if (step is ManualTransfer.Step.Write) throw InterruptedException()
+                true
+            }.run(rollback)
+        }
+        assertEquals(listOf(0x84), commands.filter { it.command == GekkoBootCommand.FLASH_WRITE }.map { it.address })
+        assertEquals(0x63.toByte(), lamp.flash[0x84])
+        assertEquals(0xbb.toByte(), lamp.flash[0xc0])
+        assertThrows(InvalidFlashData::class.java) {
+            manualPackets(listOf(FlashBlock(2, byteArrayOf(1))), MemoryArea.FLASH)
+        }
+
+        commands.clear()
+        val eeprom = manualPackets(listOf(FlashBlock(0, ByteArray(130) { 10 })), MemoryArea.EEPROM)
+        ManualTransfer(MemoryArea.EEPROM, LegacyProtocol.stockEepromPassword, transmit) { true }.run(eeprom)
+        assertEquals(listOf(GekkoBootCommand.EEPROM_UNLOCK) + List(3) { GekkoBootCommand.EEPROM_WRITE },
+            commands.map { it.command })
+        assertEquals(listOf(64, 64, 2), commands.drop(1).map { it.count })
+        assertArrayEquals(ByteArray(130) { 10 }, lamp.eeprom.copyOf(130))
+    }
+
     @Test fun deltaUsesFileBytesAndKeepsFlashPageSpansAndResetWord() {
         val file = listOf(FlashBlock(0, byteArrayOf(5, 0xc0.toByte(), 1, 3, 4)))
         val current = listOf(FlashBlock(0, byteArrayOf(7, 0xc0.toByte(), 1, 9, 4)))
-        val flash = memoryDelta(file, current, MemoryArea.FLASH).single()
+        val deltas = memoryDelta(file, current, MemoryArea.FLASH)
+        val flash = deltas.apply.single()
         assertEquals(0, flash.address)
         assertArrayEquals(byteArrayOf(5, 0xc0.toByte(), 1, 3), flash.data)
-        assertArrayEquals(byteArrayOf(5, 0xc0.toByte()), memoryDelta(
-            listOf(FlashBlock(0, byteArrayOf(5))), current, MemoryArea.FLASH).single().data)
+        val rollback = deltas.rollback.single()
+        assertEquals(flash.address, rollback.address)
+        assertArrayEquals(byteArrayOf(7, 0xc0.toByte(), 1, 9), rollback.data)
+        val reset = memoryDelta(listOf(FlashBlock(1, byteArrayOf(0xc1.toByte()))), current, MemoryArea.FLASH)
+        assertArrayEquals(byteArrayOf(7, 0xc1.toByte()), reset.apply.single().data)
+        assertArrayEquals(byteArrayOf(7, 0xc0.toByte()), reset.rollback.single().data)
         val eeprom = memoryDelta(file, current, MemoryArea.EEPROM)
-        assertEquals(listOf(0, 3), eeprom.map { it.address })
-        assertArrayEquals(byteArrayOf(5), eeprom[0].data)
-        assertArrayEquals(byteArrayOf(3), eeprom[1].data)
-        assertEquals(emptyList<FlashBlock>(), memoryDelta(file, file, MemoryArea.FLASH))
+        assertEquals(listOf(0, 3), eeprom.apply.map { it.address })
+        assertEquals(listOf(0, 3), eeprom.rollback.map { it.address })
+        assertArrayEquals(byteArrayOf(5), eeprom.apply[0].data)
+        assertArrayEquals(byteArrayOf(3), eeprom.apply[1].data)
+        assertArrayEquals(byteArrayOf(7), eeprom.rollback[0].data)
+        assertArrayEquals(byteArrayOf(9), eeprom.rollback[1].data)
+        assertEquals(MemoryDelta(emptyList(), emptyList()), memoryDelta(file, file, MemoryArea.FLASH))
     }
 
     @Test fun fullBackupRequiresBothUnlocksEvenForEepromOnly() {
@@ -32,18 +202,18 @@ class VerifiedFlashTest {
         val keys = listOf(LegacyProtocol.stockFlashPassword, LegacyProtocol.stockEepromPassword)
         lamp.rejectEepromUnlock = true
         assertThrows(FlashStateFailure::class.java) {
-            readMemoryBackup(lamp, keys[0], keys[1], setOf(MemoryArea.EEPROM), Journal())
+            readMemoryBackup(lamp, keys[0], keys[1], setOf(MemoryArea.EEPROM))
         }
         assertEquals(listOf(GekkoBootCommand.FLASH_UNLOCK, GekkoBootCommand.EEPROM_UNLOCK), lamp.commands.map { it.command })
 
         lamp.rejectEepromUnlock = false
         lamp.commands.clear()
-        val files = readMemoryBackup(lamp, keys[0], keys[1], setOf(MemoryArea.EEPROM), Journal())
+        val files = readMemoryBackup(lamp, keys[0], keys[1], setOf(MemoryArea.EEPROM))
         assertEquals(setOf("indigo-eeprom.eep"), files.keys)
         assertArrayEquals(lamp.eeprom, IntelHex.parse(files.getValue("indigo-eeprom.eep").reader()).single().data)
         assertEquals(0, lamp.commands.count { it.command == GekkoBootCommand.FLASH_READ })
 
-        val both = readMemoryBackup(lamp, keys[0], keys[1], MemoryArea.entries.toSet(), Journal())
+        val both = readMemoryBackup(lamp, keys[0], keys[1], MemoryArea.entries.toSet())
         val output = java.io.ByteArrayOutputStream()
         writeMemoryBackup(output, both)
         java.util.zip.ZipInputStream(output.toByteArray().inputStream()).use { zip ->
@@ -51,8 +221,26 @@ class VerifiedFlashTest {
             val snapshot = IntelHex.parse(zip.readBytes().toString(Charsets.US_ASCII).reader()).single().data
             assertEquals(header, snapshot.size)
             assertArrayEquals(byteArrayOf(0x8b.toByte(), 0xc0.toByte()), snapshot.copyOf(2))
+            assertEquals("indigo-flash-full.hex", zip.nextEntry.name)
+            val full = IntelHex.parse(zip.readBytes().toString(Charsets.US_ASCII).reader()).single()
+            assertEquals(0, full.address)
+            assertArrayEquals(lamp.flash, full.data)
             assertEquals("indigo-eeprom.eep", zip.nextEntry.name)
+            assertNull(zip.nextEntry)
         }
+        assertEquals((0 until lamp.flash.size step 128).map { GekkoBootReply(GekkoBootCommand.FLASH_READ, it, 128) },
+            lamp.commands.filter { it.command == GekkoBootCommand.FLASH_READ })
+        assertEquals(emptyList<Pair<Int, Int>>(), lamp.writes)
+    }
+
+    @Test fun fullFlashBackupWorksWithApplicationEntryDisabled() {
+        val lamp = Lamp()
+        lamp.flash[header + 2] = 0xff.toByte()
+        lamp.flash[header + 3] = 0xff.toByte()
+        val files = readMemoryBackup(lamp, LegacyProtocol.stockFlashPassword, LegacyProtocol.stockEepromPassword,
+            setOf(MemoryArea.FLASH))
+        assertEquals(setOf("indigo-flash-full.hex"), files.keys)
+        assertArrayEquals(lamp.flash, IntelHex.parse(files.getValue("indigo-flash-full.hex").reader()).single().data)
     }
 
     @Test fun eepromBackupAndWriteTouchOnlySelectedByteRanges() {
@@ -392,7 +580,7 @@ class VerifiedFlashTest {
         override fun clear() { data = null }
     }
 
-    private inner class Lamp(receiveBytes: Int = 132, correctMcu: Boolean = true) : BootExchange {
+    private inner class Lamp(receiveBytes: Int = 132, correctMcu: Boolean = true, val directWrites: Boolean = false) : BootExchange {
         val eeprom = ByteArray(256) { 55 }
         val flash = ByteArray(4096) { 99 }.apply {
             this[0] = 0x5f
@@ -454,7 +642,7 @@ class VerifiedFlashTest {
                         val denied = listOf(reply.command.replyId, 0)
                         return denied + (-denied.sum() and 255)
                     }
-                    if (address != header) assertEquals(0xffff, word(header + 2))
+                    if (address != header && !directWrites) assertEquals(0xffff, word(header + 2))
                     if (address == 0) assertEquals(0xc63f, word(page))
                     if (address == interruptAt) {
                         interruptAt = null

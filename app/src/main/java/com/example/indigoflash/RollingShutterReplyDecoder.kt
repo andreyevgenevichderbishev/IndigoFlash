@@ -2,6 +2,7 @@ package com.example.indigoflash
 
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 internal object RollingShutterReplyDecoder {
     data class Outcome(
@@ -11,15 +12,11 @@ internal object RollingShutterReplyDecoder {
         val transitions: Int,
         val headerAmbiguous: Boolean = false,
         val tailAmbiguous: Boolean = false,
-        val centerVote: OpticalSignal.Analysis? = null,
-        val phaseVote: OpticalSignal.Analysis? = null,
-        val centerAmbiguous: Boolean = false,
-        val phaseAmbiguous: Boolean = false,
-        val recoveryTried: Boolean = false,
+        val unexpected: List<Int>? = null,
     ) {
-        val conflict: Boolean get() = headerAmbiguous || tailAmbiguous || centerAmbiguous || phaseAmbiguous ||
-            different(header, tail) || different(centerVote, phaseVote)
-        val answer: OpticalSignal.Analysis? get() = if (conflict) null else header ?: tail ?: centerVote ?: phaseVote
+        val conflict: Boolean get() = headerAmbiguous || tailAmbiguous ||
+            (header != null && tail != null && header.bytes != tail.bytes)
+        val answer: OpticalSignal.Analysis? get() = if (conflict) null else header ?: tail
     }
 
     private data class Edge(val from: Long, val to: Long, val rising: Boolean) {
@@ -27,24 +24,8 @@ internal object RollingShutterReplyDecoder {
     }
 
     private data class Packet(val bytes: List<Int>, val end: Long)
-    private data class Recovery(val answer: OpticalSignal.Analysis? = null, val ambiguous: Boolean = false)
-    private data class TailVote(val packet: Packet? = null, val ambiguous: Boolean = false)
 
     fun analyzeCapture(
-        raw: OpticalSamples, normalized: OpticalSamples?, bitNanos: Long, reply: GekkoBootReply
-    ): Outcome {
-        val direct = analyzePrimary(raw, normalized, bitNanos, reply)
-        if (direct.answer != null || direct.conflict) return direct
-
-        val center = recover(listOf(normalized ?: raw), bitNanos, direct.contrast, reply, shifted = false)
-        val phase = recover(listOfNotNull(normalized, raw).distinct(), bitNanos, direct.contrast, reply, shifted = true)
-        return direct.copy(
-            centerVote = center.answer, phaseVote = phase.answer,
-            centerAmbiguous = center.ambiguous, phaseAmbiguous = phase.ambiguous, recoveryTried = true,
-        )
-    }
-
-    private fun analyzePrimary(
         raw: OpticalSamples, normalized: OpticalSamples?, bitNanos: Long, reply: GekkoBootReply
     ): Outcome {
         if (normalized == null) return analyze(raw, bitNanos, reply)
@@ -63,54 +44,17 @@ internal object RollingShutterReplyDecoder {
             (corrected.header ?: baseline.header).takeUnless { headerAmbiguous },
             (corrected.tail ?: baseline.tail).takeUnless { tailAmbiguous },
             rawContrast, if (corrected.answer != null) corrected.transitions else baseline.transitions,
-            headerAmbiguous, tailAmbiguous
+            headerAmbiguous, tailAmbiguous,
+            when {
+                corrected.unexpected == null -> baseline.unexpected
+                baseline.unexpected == null || corrected.unexpected == baseline.unexpected -> corrected.unexpected
+                else -> null
+            }
         )
     }
 
     private fun different(first: OpticalSignal.Analysis?, second: OpticalSignal.Analysis?): Boolean =
         first != null && second != null && first.bytes != second.bytes
-
-    // Recovery decoders from Autotune Test 32, using the reply format of the Flash command in flight.
-    private fun recover(
-        sources: List<OpticalSamples>, bitNanos: Long, rawContrast: Double, reply: GekkoBootReply, shifted: Boolean
-    ): Recovery {
-        val thresholds = if (shifted) listOf(.20, .35, .50, .65) else listOf(.20)
-        val margin = bitNanos * 15 / 1000
-        var answer: OpticalSignal.Analysis? = null
-        for (samples in sources) {
-            if (samples.size < 3) continue
-            val range = samples.lightRange()
-            val contrast = range.endInclusive - range.start
-            if (contrast < 12.0) continue
-            val lastSample = samples.time(samples.size - 1)
-            for (fraction in thresholds) {
-                if (Thread.interrupted()) throw InterruptedException()
-                val signal = Signal(samples, range.start + contrast * fraction)
-                val periods = if (shifted) listOf(bitNanos, bitNanos - margin, bitNanos + margin)
-                    else listOf(bitNanos, signal.estimateBit(bitNanos))
-                for (period in periods.distinct()) for (edge in signal.candidates) {
-                    if (Thread.interrupted()) throw InterruptedException()
-                    if (!edge.rising || edge.to - edge.from >= period) continue
-                    for (length in reply.lengths) {
-                        if (edge.from + (11L * (length - 1) + 1) * period > lastSample) continue
-                        val match = if (shifted) signal.sweepTail(edge, period, reply, length)
-                            else signal.centerTail(edge, period, reply, length)
-                        if (match == null) continue
-                        if (match.ambiguous || (answer != null && answer.bytes != match.packet?.bytes)) {
-                            return Recovery(ambiguous = true)
-                        }
-                        val packet = checkNotNull(match.packet)
-                        if (answer == null) answer = OpticalSignal.Analysis(
-                            bitNanos = period.toDouble(), intervalsNanos = 0.0, transitions = signal.edges.size,
-                            bytes = packet.bytes, complete = true, syncInferred = true, endNanos = packet.end,
-                            contrast = rawContrast, timingEstimated = period != bitNanos, expectedReplyId = reply.command.replyId
-                        )
-                    }
-                }
-            }
-        }
-        return Recovery(answer)
-    }
 
     fun analyze(samples: OpticalSamples, bitNanos: Long, reply: GekkoBootReply): Outcome {
         val replyId = reply.command.replyId
@@ -122,6 +66,7 @@ internal object RollingShutterReplyDecoder {
 
         val headerMatches = linkedMapOf<List<Int>, OpticalSignal.Analysis>()
         val tailMatches = linkedMapOf<List<Int>, OpticalSignal.Analysis>()
+        val unexpected = mutableSetOf<List<Int>>()
         var transitions = 0
         for (fraction in listOf(.50, .35, .15)) {
             if (Thread.interrupted()) throw InterruptedException()
@@ -149,7 +94,11 @@ internal object RollingShutterReplyDecoder {
                         for (length in reply.lengths) {
                             val packet = signal.readTail(secondStart, period, replyId, length) ?: continue
                             val bytes = packet.bytes
-                            if (!reply.accepts(bytes)) continue
+                            if (!reply.hasExpectedFormat(bytes)) continue
+                            if (!reply.accepts(bytes)) {
+                                if (unexpected.size < 2) unexpected += bytes
+                                continue
+                            }
                             matches.getOrPut(bytes) {
                                 OpticalSignal.Analysis(
                                     bitNanos = period.toDouble(),
@@ -173,11 +122,14 @@ internal object RollingShutterReplyDecoder {
         // Preserve the existing edge-based header decoder for uneven illumination.
         if (headerMatches.isEmpty()) {
             val baseline = OpticalSignal.analyze(samples, bitNanos, replyId)
-            if (baseline.checksumValid && reply.accepts(baseline.bytes)) headerMatches[baseline.bytes] = baseline
+            if (baseline.checksumValid && reply.hasExpectedFormat(baseline.bytes)) {
+                if (reply.accepts(baseline.bytes)) headerMatches[baseline.bytes] = baseline
+                else if (unexpected.size < 2) unexpected += baseline.bytes
+            }
         }
         return Outcome(
             headerMatches.values.singleOrNull(), tailMatches.values.singleOrNull(), contrast, transitions,
-            headerMatches.size > 1, tailMatches.size > 1
+            headerMatches.size > 1, tailMatches.size > 1, unexpected.singleOrNull()
         )
     }
 
@@ -271,80 +223,6 @@ internal object RollingShutterReplyDecoder {
             val end = start + 11 * period
             if (readBit(end, period) != 1 || readBit(end + period, period) != 1) return null
             return Packet(bytes, end)
-        }
-
-        fun sweepTail(edge: Edge, period: Long, reply: GekkoBootReply, length: Int): TailVote? {
-            // Exposure can shift the apparent edge. Require three adjacent phases to agree.
-            var confirmed: Packet? = null
-            for (margin in listOf(3 * period / 10, 3 * period / 8)) {
-                var previous: List<Int>? = null
-                var consecutive = 0
-                for (offset in -8..8) {
-                    val start = edge.midpoint + offset * period / 40
-                    val packet = voteTail(start, period, margin, .65, .85, reply, length)
-                    if (packet == null || packet.bytes != previous) consecutive = 0
-                    previous = packet?.bytes
-                    if (packet == null || ++consecutive < 3) continue
-                    if (confirmed != null && confirmed.bytes != packet.bytes) return TailVote(ambiguous = true)
-                    confirmed = packet
-                }
-            }
-            return confirmed?.let { TailVote(it) }
-        }
-
-        fun centerTail(edge: Edge, period: Long, reply: GekkoBootReply, length: Int): TailVote? {
-            var match: Packet? = null
-            for (start in phases(edge, period)) {
-                val packet = voteTail(start, period, period / 4, .62, .80, reply, length) ?: continue
-                if (match != null && match.bytes != packet.bytes) return TailVote(ambiguous = true)
-                match = packet
-            }
-            return match?.let { TailVote(it) }
-        }
-
-        private fun voteTail(
-            start: Long, period: Long, margin: Long, minBit: Double, minMean: Double, reply: GekkoBootReply, length: Int
-        ): Packet? {
-            val bytes = ArrayList<Int>(length)
-            bytes += reply.command.replyId
-            var byteStart = start
-            var confidence = 0.0
-            for (index in 1 until length) {
-                if (index > 1) {
-                    val predicted = byteStart + 11 * period
-                    byteStart = if (length == 3) predicted else nextStart(predicted, period) ?: return null
-                }
-                var value = 0
-                for (bit in 0..10) {
-                    val score = voteBit(byteStart + bit * period, period, margin)
-                    if (abs(score) < minBit) return null
-                    if (bit == 0 && score > 0 || bit >= 9 && score < 0) return null
-                    if (bit in 1..8 && score > 0) value = value or (1 shl (bit - 1))
-                    confidence += abs(score)
-                }
-                bytes += value
-                if (length > 3 && index == 2 && reply.command.isRead &&
-                    !reply.matchesReadAddress(bytes[1], value)) return null
-            }
-            val end = byteStart + 11 * period
-            for (idle in 0..1) {
-                val score = voteBit(end + idle * period, period, margin)
-                if (score < minBit) return null
-                confidence += score
-            }
-            return if (confidence / (11 * (length - 1) + 2) >= minMean && reply.accepts(bytes)) Packet(bytes, end)
-                else null
-        }
-
-        /** The sign represents the decoded level and the magnitude is its share of the samples. */
-        private fun voteBit(start: Long, period: Long, margin: Long): Double {
-            val first = firstAt(start + margin)
-            val after = firstAt(start + period - margin)
-            val count = after - first
-            if (count < 3) return 0.0
-            val light = lightCount[after] - lightCount[first]
-            val dark = count - light
-            return if (dark >= light) dark.toDouble() / count else -light.toDouble() / count
         }
 
         /** Re-anchor every UART byte so timing error does not accumulate over a long Flash read. */

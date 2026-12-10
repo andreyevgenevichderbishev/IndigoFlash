@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Indigo Flash Ext Help</title>
+  <title>Indigo Flash Help</title>
   <link rel="stylesheet" href="manual.css">
 </head>
 <body>
   <main>
-    <h1>Indigo Flash Ext Help</h1>
+    <h1>Indigo Flash Help</h1>
     <nav id="contents" aria-labelledby="contents-title">
       <h2 id="contents-title">Contents</h2>
       <ol>
@@ -18,7 +18,8 @@
         <li><a href="#write">Write to the flashlight</a></li>
         <li><a href="#recovery">Create a recovery patch</a></li>
         <li><a href="#eeprom">Read and write EEPROM</a></li>
-        <li><a href="#memory-backup">Compare and back up memory</a></li>
+        <li><a href="#patch">.vkp tab</a></li>
+        <li><a href="#memory-backup">Back up memory</a></li>
         <li><a href="#protocol">Flash and EEPROM optical protocol</a></li>
       </ol>
     </nav>
@@ -30,16 +31,13 @@
         <li>Loosen the flashlight’s tailcap to disconnect power.</li>
         <li>Hold the button while tightening the tailcap. Keep holding until the button glows dim green.</li>
         <li>Aim the flashlight at the phone’s flash and camera.</li>
-        <li>Give Indigo Flash Ext camera access.</li>
+        <li>Give Indigo Flash camera access.</li>
       </ol>
       <a class="back" href="#contents">Back to contents</a>
     </section>
 
     <section id="diagnostics">
       <h2>Link test and auto-tune</h2>
-      <p>Camera settings lets you choose the YUV resolution, exposure, and processing. In the Link report section, tap Detailed report to see the last optical reply, decoder results, a brightness plot, and camera capabilities. You can export brightness samples and capture settings to CSV.</p>
-      <p>Choose Auto exposure to set a fixed exposure compensation. The available EV levels depend on the selected camera. The detailed report shows the requested level and the value reported by Camera2.</p>
-      <p>Use the button next to Connection settings to select the camera that reads the flashlight’s reply. The choice is saved immediately and used for reading and writing Flash and for connection tests. Auto selects a rear camera.</p>
       <p>Test link sends an unlock command using the bit duration in Settings. The report shows the delay to first exposure, bit duration, tone curve, whether a reply arrived, and the unlock result.</p>
       <p>Auto-tune takes five readings. For each reading, the phone flashes once and opens the camera. The report shows the average delay to first exposure. The app fills in the calculated bit duration and uses one unlock command to test it. Tap Save to use this timing when writing.</p>
       <p>If comparable camera timestamps are unavailable, set the bit duration manually and run the connection test. If the camera does not provide exposure or row readout data, the app reports that it cannot read the optical reply on that camera.</p>
@@ -80,12 +78,14 @@
       </ol>
       <p>When writing part of a page, the bootloader reads the other bytes, erases the page, and writes it back in full. A confirmed packet counts immediately. If a confirmation is lost, the app reads back the sent range. Writing continues when the bytes match. If they differ, the app offers to retry the current packet.</p>
       <p>Each cell on the Flash map is a page, labeled with its hexadecimal address. Green marks completed pages, red marks the current packet, blue marks pages waiting, and gray marks pages outside the operation. The counter and timer show pages written, elapsed time, and estimated time remaining. The summary gives the actual time, application bytes written, and read failures. Tap Save in the reply log to export a text file.</p>
+      <h3>Manual mode</h3>
+      <p>The Manual mode. Unsafe. checkbox is in Settings between the link report and the passwords. It enables manual writing on the Flash, EEPROM and .vkp tabs. On the Flash and EEPROM tabs, file selection and writing remain available. Flash uses one transmission per page. EEPROM packets contain up to 64 bytes. The phone transmits each command with its flash. After unlock and each packet, check the flashlight indicator and tap Next or Repeat in the log. Green without red means a successful reply from the stock bootloader. The time estimate is disabled. Changes to reset page 0 require camera mode.</p>
       <a class="back" href="#contents">Back to contents</a>
     </section>
 
     <section id="recovery">
       <h2>Create a recovery patch</h2>
-      <p>Choose the original HEX file and tap Create recovery patch. The app reads every affected page in full from the flashlight and shows the pages on the Flash map. The counter shows pages read, and the timer shows elapsed and estimated remaining time. Choose where to save the HEX when reading finishes.</p>
+      <p>Choose a HEX file on the Flash tab or an EEP file on the EEPROM tab, then tap Create recovery patch. The app compares the selected file with the flashlight. When there are differences, it asks where to save <code>-rollback.vkp</code>. After applying the original file, open the rollback file on the <code>.vkp</code> tab and tap Write to flashlight to restore the bytes read from the flashlight.</p>
       <p>Power loss after a page erase can destroy bytes outside the changed range. Put the same flashlight back into bootloader mode. The app lets you resume the write or choose the saved recovery HEX to restore the original pages.</p>
       <a class="back" href="#contents">Back to contents</a>
     </section>
@@ -93,21 +93,40 @@
     <section id="eeprom">
       <h2>Read and write EEPROM</h2>
       <p>In the EEPROM tab, choose a text <code>.eep</code> file in Intel HEX format. Indigo 1.7 accepts addresses <code>0x0000–0x00FF</code>, including single bytes.</p>
-      <p>Create recovery patch reads the ranges listed in the file and saves them to a new <code>.eep</code>. Write to the flashlight writes those ranges. If a write reply is lost, the app reads the bytes back and offers to retry if they differ or the read fails.</p>
+      <p>Create recovery patch compares the selected ranges and saves the differences in a rollback <code>.vkp</code> file. Write to the flashlight writes those ranges. If a write reply is lost, the app reads the bytes back and offers to retry if they differ or the read fails.</p>
       <p>Enter a custom EEPROM password in Settings and tap Save. Leave the field blank to use the stock EEPROM password. Link tests use the password for the selected tab.</p>
       <a class="back" href="#contents">Back to contents</a>
     </section>
 
+    <section id="patch">
+      <h2>.vkp tab</h2>
+      <p>Choose a <code>.vkp</code> file. Its header appears in the log.</p>
+      <pre>; Author: name
+; Firmware: Indigo 1.7
+; Description: what the patch changes
+0100: 1234 ABCD</pre>
+      <p>Each entry contains a hexadecimal byte address, a colon, the old bytes, and the new bytes of the same length. The app supports <code>;</code> comments, UTF-8 and Windows-1251, <code>+HEX</code> and <code>-HEX</code> address offsets, and <code>#pragma enable old_equal_ff</code> and <code>#pragma disable old_equal_ff</code>. The file can change the application area of Flash.</p>
+      <p>Add <code>; Memory: EEPROM</code> before the EEPROM ranges. <code>; Memory: Flash</code> switches back to Flash addressing. A VKP file can contain both areas. Files without section markers address Flash.</p>
+      <p>Each Flash page must appear on a single VKP line. EEPROM ranges may share a page as long as they do not overlap.</p>
+      <p>Write to flashlight compares the flashlight with the old bytes and sends the new bytes. Roll back compares it with the new bytes and sends the old bytes. If the target bytes are already present, the app reports this and finishes.</p>
+      <p>If the data differs, cancel or save the observed bytes as a rollback patch and continue. After saving, the app continues writing without repeating the comparison. In manual mode, Write to flashlight and Roll back send the selected bytes directly. Confirm each Flash page or EEPROM packet in the log. Changes to Flash page 0 require camera mode.</p>
+      <a class="back" href="#contents">Back to contents</a>
+    </section>
+
     <section id="memory-backup">
-      <h2>Compare and back up memory</h2>
-      <p>Choose a file in the Flash or EEPROM tab and tap Compare. If the bytes match, the app logs the result. If they differ, the app offers to save a delta patch with the values from the selected file.</p>
-      <p>Enter both passwords in Settings and tap Backup. Select the memory areas to include. After unlocking both areas, the app reads the selected memory and saves a ZIP with <code>indigo-flash.hex</code>, <code>indigo-eeprom.eep</code>, or both. The Flash HEX contains the application area with its reset jump reconstructed in the file.</p>
+      <h2>Back up memory</h2>
+      <p>Enter both passwords in Settings and tap Backup. Select the memory areas to include. After unlocking both areas, the app reads the selected memory and prompts you to save a ZIP.</p>
+      <ul>
+        <li><code>indigo-flash-full.hex</code> contains all Flash, including the actual reset vector, bootloader header, and bootloader code. The header may contain passwords. This image is for archiving or use with a hardware programmer.</li>
+        <li><code>indigo-flash.hex</code> contains the application area with its reset jump reconstructed for optical flashing. The app exports it when the header contains a valid application entry point.</li>
+        <li><code>indigo-eeprom.eep</code> contains EEPROM if selected.</li>
+      </ul>
       <a class="back" href="#contents">Back to contents</a>
     </section>
 
     <section id="protocol">
       <h2>Flash and EEPROM optical protocol</h2>
-      <p>Each byte is sent with one start bit, eight data bits least significant bit first, and two stop bits. Light represents zero. A request starts with the sync byte <code>00</code>, followed by the command code and its parameters. Requests and replies end with an 8-bit checksum. Flash and EEPROM use two-byte addresses, sent low byte first.</p>
+      <p>Each byte is sent with one start bit, eight data bits least significant bit first, and two stop bits. Light represents zero. When receiving a reply, the app starts the camera after the final checksum bit. The phone flash is off while the final two stop bits elapse during camera startup. A request starts with the sync byte <code>00</code>, followed by the command code and its parameters. Requests and replies end with an 8-bit checksum. Flash and EEPROM use two-byte addresses, sent low byte first.</p>
       <h3>Bootloader commands</h3>
       <p>Each line shows the request code and reply code in hexadecimal.</p>
       <ul>

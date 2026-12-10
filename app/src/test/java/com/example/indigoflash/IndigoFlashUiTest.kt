@@ -12,30 +12,27 @@ import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
-import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
 import android.net.Uri
+import android.os.Bundle
 import android.os.Looper
 import android.os.LocaleList
 import android.util.Range
-import android.util.Rational
 import android.util.Size
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebView
-import android.widget.EditText
 import android.widget.Button
 import android.widget.CheckBox
+import android.widget.EditText
 import android.widget.ScrollView
-import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toolbar
 import java.io.File
-import java.io.StringWriter
 import java.util.Locale
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertSame
-import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -44,14 +41,107 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
-import org.robolectric.shadows.ShadowDialog
 import org.robolectric.shadows.ShadowCameraCharacteristics
+import org.robolectric.shadows.ShadowDialog
 import org.robolectric.shadows.StreamConfigurationMapBuilder
 import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "ru")
 class IndigoFlashUiTest {
+    @Test fun vkpIsFirstAndManualModeCanWriteAndRollBackOutsidePageZero() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        val root = activity.findViewById<ViewGroup>(android.R.id.content)
+        val tab = root.findViewWithTag<Button>("tab_patch")
+        assertEquals(".vkp", tab.text.toString())
+        assertTrue(tab.isSelected)
+        assertEquals(listOf(".vkp", "EEPROM", "Flash"),
+            views(tab.parent as View).filterIsInstance<Button>().map { it.text.toString() })
+        val write = views(root).filterIsInstance<Button>().single { it.text.toString() == "Записать" }
+        val rollback = views(root).filterIsInstance<Button>().single { it.text.toString() == "Откатить" }
+        assertFalse(write.isEnabled)
+        val choose = views(root).filterIsInstance<Button>().single { it.text.toString() == "Выбрать .vkp" }
+        val file = File(activity.cacheDir, "fixture.vkp")
+        fun pick(content: String) {
+            choose.performClick()
+            val request = shadowOf(activity).nextStartedActivityForResult
+            file.writeText(content)
+            shadowOf(activity).callOnActivityResult(request.requestCode, Activity.RESULT_OK, Intent().setData(Uri.fromFile(file)))
+            for (attempt in 0 until 150) {
+                shadowOf(Looper.getMainLooper()).idle()
+                if (choose.isEnabled) break
+                Thread.sleep(10)
+            }
+        }
+        pick("; Автор: Тест\n; Прошивка: Indigo 1.7\n; Описание: пример\n0100: 1234 ABCD\n; Memory: EEPROM\n0000: 55 AA\n")
+        assertTrue(write.isEnabled)
+        assertTrue(rollback.isEnabled)
+        val header = "Автор: Тест\nПрошивка: Indigo 1.7\nОписание: пример"
+        assertTrue(root.findViewWithTag<TextView>("reply_log").text.contains(header))
+        val selected = root.findViewWithTag<TextView>("selected_patch")
+        val card = selected.parent as ViewGroup
+        assertEquals("fixture.vkp", selected.text.toString())
+        assertEquals("Файл .vkp", (card.getChildAt(0) as TextView).text.toString())
+        assertEquals(listOf("Выбрать .vkp", "Записать", "Откатить"),
+            views(card).filterIsInstance<Button>().map { it.text.toString() })
+        assertFalse(views(card).filterIsInstance<TextView>().any { it.text.contains("Автор:") || it.text.contains("ABCD") })
+        assertEquals(null, root.findViewWithTag<CheckBox>("manual_confirm"))
+        setManualMode(activity, root, true)
+        assertTrue(write.isEnabled)
+        assertTrue(rollback.isEnabled)
+        assertFalse(views(root).filterIsInstance<Button>().single { it.text.toString() == "Дальше" }.isEnabled)
+        pick("0000: 8BC0 8CC0\n")
+        assertFalse(write.isEnabled)
+        assertFalse(rollback.isEnabled)
+        assertTrue(views(card).filterIsInstance<TextView>().any { it.text == activity.getString(R.string.manual_page_zero) })
+        setManualMode(activity, root, false)
+        assertTrue(write.isEnabled)
+        assertTrue(rollback.isEnabled)
+
+        pick("0100: 12 AB\n0101: 34 CD\n")
+        assertFalse(write.isEnabled)
+        assertTrue(views(root).filterIsInstance<TextView>().any {
+            it.isShown && it.text.contains("Одна страница — одно изменение.")
+        })
+        controller.pause().stop().destroy()
+    }
+
+    @Test fun savesTheGeneratedRecoveryAsASingleVkpFile() {
+        val content = VkpFile.encode("Recovery", listOf(VkpChange(24, byteArrayOf(12), byteArrayOf(34), MemoryArea.EEPROM)))
+        val saved = Bundle().apply {
+            putBundle("vkpRecovery", Bundle().apply {
+                putString("name", "fixture-rollback.vkp")
+                putString("text", content)
+            })
+        }
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup(saved)
+        val activity = controller.get()
+        val output = File(activity.cacheDir, "fixture-rollback.vkp")
+        val request = ReflectionHelpers.getStaticField<Int>(MainActivity::class.java, "EXPORT_VKP_RECOVERY")
+        shadowOf(activity).callOnActivityResult(request, Activity.RESULT_OK, Intent().setData(Uri.fromFile(output)))
+        assertEquals(content, output.readText())
+        val changes = VkpFile.parse(output.readText()).eeprom()
+        assertArrayEquals(byteArrayOf(34), changes.single().new)
+        controller.pause().stop().destroy()
+    }
+
+    private fun setManualMode(activity: MainActivity, root: ViewGroup, enabled: Boolean) {
+        views(root).filterIsInstance<Toolbar>().single().menu.performIdentifierAction(R.string.settings, 0)
+        val manual = root.findViewWithTag<CheckBox>("manual_confirm")
+        assertEquals("Ручной режим. Небезопасно.", manual.text.toString())
+        val report = root.findViewWithTag<View>("link_report")
+        val password = views(root).filterIsInstance<TextView>().single { it.text.toString() == "Пароль Flash (пусто — штатный)" }
+        val card = manual.parent as ViewGroup
+        val cards = card.parent as ViewGroup
+        assertEquals(cards.indexOfChild(report.parent as View) + 1, cards.indexOfChild(card))
+        assertEquals(cards.indexOfChild(card) + 1, cards.indexOfChild(password.parent as View))
+        manual.isChecked = enabled
+        assertEquals(enabled, activity.getSharedPreferences("optical-timing", Activity.MODE_PRIVATE)
+            .getBoolean("manualConfirm", false))
+        activity.onBackPressed()
+    }
+
     @Test fun packetWarningOffersRetryAndStop() {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val activity = controller.get()
@@ -73,9 +163,10 @@ class IndigoFlashUiTest {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val activity = controller.get()
         val root = activity.findViewById<ViewGroup>(android.R.id.content)
+        root.findViewWithTag<View>("tab_flash").performClick()
         fun shown(text: String) = views(root).filterIsInstance<TextView>().single { it.text.toString() == text && it.isShown }
         val toolbar = views(root).filterIsInstance<Toolbar>().single()
-        assertEquals("Indigo Flash Ext", toolbar.title)
+        assertEquals("Indigo Flash Lite", toolbar.title)
         assertFalse(views(root).filterIsInstance<TextView>().any {
             it.text.contains("Направь фонарь на вспышку и камеру")
         })
@@ -162,6 +253,38 @@ class IndigoFlashUiTest {
         controller.pause().stop().destroy()
     }
 
+    @Test fun warnsAtStartupWhenReceiverLacksManualExposure() {
+        val manager = RuntimeEnvironment.getApplication().getSystemService(CameraManager::class.java)
+        val camera = ShadowCameraCharacteristics.newCameraCharacteristics()
+        val metadata = shadowOf(camera)
+        metadata.set(CameraCharacteristics.LENS_FACING, CameraCharacteristics.LENS_FACING_BACK)
+        metadata.set(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE, Rect(0, 0, 640, 480))
+        metadata.set(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP,
+            StreamConfigurationMapBuilder.newBuilder().addOutputSize(ImageFormat.YUV_420_888, Size(640, 480)).build())
+        metadata.set(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES,
+            intArrayOf(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR))
+        metadata.set(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE, Range(100_000L, 33_333_333L))
+        ReflectionHelpers.setField(camera, "mAvailableResultKeys", emptyList<CaptureResult.Key<*>>())
+        shadowOf(manager).addCamera("0", camera)
+        assertFalse(FlashCalibrationCamera.supportsManualReception(manager))
+
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val warning = controller.get().findViewById<ViewGroup>(android.R.id.content)
+            .findViewWithTag<View>("manual_exposure_warning")
+        for (attempt in 0 until 150) {
+            shadowOf(Looper.getMainLooper()).idle()
+            if (warning.isShown) break
+            Thread.sleep(10)
+        }
+        assertTrue(warning.isShown)
+        assertEquals("Ручной выбор экспозиции для камер недоступен. Чтение ответа фонаря невозможно.",
+            views(warning).filterIsInstance<TextView>().single().text.toString())
+
+        metadata.set(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE, Range(100, 800))
+        assertTrue(FlashCalibrationCamera.supportsManualReception(manager))
+        controller.pause().stop().destroy()
+    }
+
     @Test fun replyLogHasItsOwnScrollableViewport() {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val root = controller.get().findViewById<ViewGroup>(android.R.id.content)
@@ -194,155 +317,6 @@ class IndigoFlashUiTest {
             root.findViewWithTag<TextView>("link_report").text.toString())
         assertTrue(test.isEnabled)
         controller.pause().stop().destroy()
-    }
-
-    @Test fun opensCameraOptionsAndDetailedReportFromSettings() {
-        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
-        val activity = controller.get()
-        val root = activity.findViewById<ViewGroup>(android.R.id.content)
-        views(root).filterIsInstance<Toolbar>().single().menu.performIdentifierAction(R.string.settings, 0)
-        root.findViewWithTag<Button>("receiver_settings").performClick()
-        val dialog = ShadowDialog.getLatestDialog() as AlertDialog
-        assertTrue(dialog.isShowing)
-        val editor = ReceiverPreferences(activity)
-        val defaults = editor.load("0")
-        assertEquals(ReceiverExposure.SHORT, defaults.exposure)
-        assertEquals(setOf(CameraProcessing.LINEAR), defaults.processing)
-        editor.save("0", ReceiverSettings(Size(640, 480), ReceiverExposure.LONG, setOf(CameraProcessing.DAYLIGHT)))
-        assertEquals(Size(640, 480), ReceiverPreferences(activity).load("0").size)
-        assertEquals(null, ReceiverPreferences(activity).load("1").size)
-        dialog.dismiss()
-
-        val settings = views(root)
-        val details = settings.filterIsInstance<Button>().single { it.text == activity.getString(R.string.details_title) }
-        val linkReport = root.findViewWithTag<TextView>("link_report")
-        assertSame(linkReport.parent, details.parent)
-        assertTrue(settings.indexOf(linkReport) < settings.indexOf(details))
-        details.performClick()
-        assertTrue(views(root).filterIsInstance<TextView>().any { it.text.toString() == activity.getString(R.string.details_empty) })
-        assertTrue(views(root).filterIsInstance<TextView>().any { it.text == activity.getString(R.string.details_camera_list) })
-        controller.pause().stop().destroy()
-    }
-
-    @Test fun fixedExposureCompensationPersistsTheCameraStep() {
-        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
-        val activity = controller.get()
-        val characteristics = ShadowCameraCharacteristics.newCameraCharacteristics()
-        val metadata = shadowOf(characteristics)
-        metadata.set(CameraCharacteristics.LENS_FACING, CameraCharacteristics.LENS_FACING_BACK)
-        metadata.set(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE, Rect(0, 0, 4000, 3000))
-        metadata.set(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP,
-            StreamConfigurationMapBuilder.newBuilder().addOutputSize(ImageFormat.YUV_420_888, Size(640, 480)).build())
-        metadata.set(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE, Range(-6, 6))
-        metadata.set(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP, Rational(1, 3))
-        ReflectionHelpers.setField(characteristics, "mAvailableRequestKeys", emptyList<CaptureRequest.Key<*>>())
-        shadowOf(activity.getSystemService(CameraManager::class.java)).addCamera("0", characteristics)
-
-        val root = activity.findViewById<ViewGroup>(android.R.id.content)
-        views(root).filterIsInstance<Toolbar>().single().menu.performIdentifierAction(R.string.settings, 0)
-        root.findViewWithTag<Button>("receiver_settings").performClick()
-        val dialog = ShadowDialog.getLatestDialog() as AlertDialog
-        val fields = views(checkNotNull(dialog.window).decorView)
-        val fixedEv = fields.filterIsInstance<CheckBox>().single { it.text == activity.getString(R.string.camera_fix_ev) }
-        val level = fields.filterIsInstance<Spinner>().last()
-        assertTrue(fixedEv.isEnabled)
-        assertFalse(level.isEnabled)
-        fixedEv.performClick()
-        assertTrue(level.isEnabled)
-        assertEquals(activity.getString(R.string.camera_ev_value, -1.0), level.getItemAtPosition(3))
-        level.setSelection(3)
-        dialog.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
-        shadowOf(Looper.getMainLooper()).idle()
-
-        val preferences = ReceiverPreferences(activity)
-        val saved = preferences.load("0")
-        assertTrue(saved.fixExposureCompensation)
-        assertEquals(-3, saved.exposureCompensationSteps)
-        assertFalse(preferences.load("1").fixExposureCompensation)
-        val range = checkNotNull(CameraEvRange.from(characteristics))
-        assertEquals(-3, range.requestedSteps(saved, manualExposure = false))
-        assertEquals(null, range.requestedSteps(saved, manualExposure = true))
-        assertEquals(null, range.requestedSteps(saved.copy(fixExposureCompensation = false), manualExposure = false))
-        assertEquals(-6, range.requestedSteps(saved.copy(exposureCompensationSteps = -12), manualExposure = false))
-        controller.pause().stop().destroy()
-    }
-
-    @Test fun detailedCaptureExportsSignalAndAllDecoderResults() {
-        val raw = object : OpticalSamples {
-            override val size = 3
-            override fun time(index: Int) = 2_000_000L + index * 250_000L
-            override fun light(index: Int) = if (index == 1) 240.0 else 4.0
-        }
-        val info = CameraCaptureInfo("0", Size(640, 480), setOf(CameraProcessing.LINEAR),
-            null, null, 30.0, 6, 5, 123L, 456L, 789L, requestedEv = -1.0, reportedEv = -1.0)
-        val details = OpticalCaptureDetails(info, raw)
-        val expected = GekkoBootReply(GekkoBootCommand.FLASH_UNLOCK)
-        val result = OpticalSignal.Analysis(25_000_000.0, 0.0, 2, listOf(0x81, 0x55, 0x2a),
-            complete = true, expectedReplyId = 0x81)
-        val decode = RollingShutterReplyDecoder.Outcome(null, null, 236.0, 2,
-            phaseVote = result, recoveryTried = true)
-        val reply = OpticalReply(expected, 25_000_000, FlashCalibration.Attempt(result.bytes, 123L, decode),
-            null, details)
-        val csv = StringWriter().apply { details.writeCsv(reply, this) }.toString()
-        assertTrue(csv.contains("# phase_vote_hex,\"81 55 2A\""))
-        assertTrue(csv.contains("# center_vote_hex,\"\""))
-        assertTrue(csv.contains("# requested_exposure_compensation_ev,\"-1.0\""))
-        assertTrue(csv.contains("# reported_exposure_compensation_ev,\"-1.0\""))
-        assertTrue(csv.contains("sensor_timestamp_ns,time_from_first_ns,luma_y"))
-        assertTrue(csv.contains("2250000,250000,240.0"))
-        assertEquals(500_000L, details.graph?.span)
-        val report = DetailedOpticalReport(RuntimeEnvironment.getApplication()).describe(reply)
-        assertTrue(report.contains("Перебор фазы · 81 55 2A"))
-        assertTrue(report.contains("Голосование по центру бита"))
-    }
-
-    @Test fun receiverChoiceIsBesideConnectionSettingsAndPersistsAcrossRestarts() {
-        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
-        val activity = controller.get()
-        val manager = activity.getSystemService(CameraManager::class.java)
-        val cameraManager = shadowOf(manager)
-        for ((id, direction) in listOf("0" to CameraCharacteristics.LENS_FACING_BACK,
-            "1" to CameraCharacteristics.LENS_FACING_FRONT)) {
-            val characteristics = ShadowCameraCharacteristics.newCameraCharacteristics()
-            val metadata = shadowOf(characteristics)
-            metadata.set(CameraCharacteristics.LENS_FACING, direction)
-            metadata.set(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE, Rect(0, 0, 4000, 3000))
-            metadata.set(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP,
-                StreamConfigurationMapBuilder.newBuilder().addOutputSize(ImageFormat.YUV_420_888, Size(640, 480)).build())
-            cameraManager.addCamera(id, characteristics)
-        }
-
-        fun openSettings(activity: MainActivity): Button {
-            val root = activity.findViewById<ViewGroup>(android.R.id.content)
-            views(root).filterIsInstance<Toolbar>().single().menu.performIdentifierAction(R.string.settings, 0)
-            val title = views(root).filterIsInstance<TextView>().single { it.text == activity.getString(R.string.timing_title) }
-            val button = root.findViewWithTag<Button>("receiver_camera_choice")
-            val row = title.parent as ViewGroup
-            assertEquals(row, button.parent)
-            assertEquals(row.indexOfChild(title) + 1, row.indexOfChild(button))
-            return button
-        }
-
-        val button = openSettings(activity)
-        assertEquals(activity.getString(R.string.receiver_camera_auto_button), button.text)
-        assertEquals("0", OpticalReceiver.select(manager, null).id)
-        assertEquals("1", OpticalReceiver.select(manager, "1").id)
-        button.performClick()
-        val list = (ShadowDialog.getLatestDialog() as AlertDialog).listView
-        val option = (0 until list.adapter.count).single {
-            list.adapter.getItem(it) == activity.getString(R.string.receiver_camera_front, "1")
-        }
-        list.performItemClick(list.adapter.getView(option, null, list), option, list.adapter.getItemId(option))
-        assertEquals(activity.getString(R.string.receiver_camera_id, "1"), button.text)
-        controller.pause().stop().destroy()
-
-        val reopened = Robolectric.buildActivity(MainActivity::class.java).setup()
-        val savedChoice = openSettings(reopened.get())
-        assertEquals(reopened.get().getString(R.string.receiver_camera_id, "1"), savedChoice.text)
-        cameraManager.removeCamera("1")
-        val failure = assertThrows(FlashStateFailure::class.java) { OpticalReceiver.select(manager, "1") }
-        assertEquals(R.string.flash_selected_camera_unavailable, failure.messageId)
-        reopened.pause().stop().destroy()
     }
 
     @Test fun showsTheCurrentFlashCommand() {
@@ -435,6 +409,7 @@ class IndigoFlashUiTest {
         try {
             val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
             val root = controller.get().findViewById<ViewGroup>(android.R.id.content)
+            root.findViewWithTag<View>("tab_flash").performClick()
             val buttons = views(root).filterIsInstance<TextView>()
             assertTrue(buttons.single { it.text.toString() == "Продолжить прерванную запись" }.isEnabled)
             assertTrue(buttons.single { it.text.toString() == "Выбрать HEX восстановления" }.isEnabled)
@@ -448,6 +423,7 @@ class IndigoFlashUiTest {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val activity = controller.get()
         val root = activity.findViewById<ViewGroup>(android.R.id.content)
+        root.findViewWithTag<View>("tab_flash").performClick()
         fun view(label: String) = views(root).filterIsInstance<TextView>().single { it.text.toString() == label }
         val write = view("Записать в фонарь")
         assertFalse(write.isEnabled)
@@ -481,6 +457,12 @@ class IndigoFlashUiTest {
         assertEquals("Карта Flash. Готово 0, в работе 0, осталось 1.", map.contentDescription.toString())
         val fileLabel = root.findViewWithTag<TextView>("selected_hex")
         assertEquals("fixture.hex", fileLabel.text.toString())
+        setManualMode(activity, root, true)
+        assertTrue(view("Выбрать .hex").isEnabled)
+        assertTrue(write.isEnabled)
+        assertFalse(view("Создать патч восстановления").isEnabled)
+        assertFalse(view("Повторить").isEnabled)
+        assertFalse(view("Дальше").isEnabled)
         controller.pause().stop().destroy()
     }
 
@@ -488,6 +470,7 @@ class IndigoFlashUiTest {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val activity = controller.get()
         val root = activity.findViewById<ViewGroup>(android.R.id.content)
+        root.findViewWithTag<View>("tab_flash").performClick()
         fun shown(text: String) = views(root).filterIsInstance<TextView>().single { it.text.toString() == text && it.isShown }
         fun pick(button: String, name: String) {
             val choose = shown(button)
@@ -504,18 +487,20 @@ class IndigoFlashUiTest {
             }
         }
         assertTrue(root.findViewWithTag<View>("tab_flash").isSelected)
-        assertFalse(shown("Сравнить с Flash").isEnabled)
         pick("Выбрать .hex", "profile.eep")
         assertFalse(shown("Записать в фонарь").isEnabled)
         assertTrue(views(root).filterIsInstance<TextView>().any { it.isShown && it.text.contains("Файл .eep открывается во вкладке EEPROM.") })
         root.findViewWithTag<View>("tab_eeprom").performClick()
         assertEquals(null, root.findViewWithTag<FlashPageMap>("flash_page_map"))
-        assertFalse(shown("Сравнить с EEPROM").isEnabled)
         pick("Выбрать .eep", "profile.eep")
         assertTrue(shown("Создать патч восстановления").isEnabled)
         assertTrue(shown("Записать в фонарь").isEnabled)
-        assertTrue(shown("Сравнить с EEPROM").isEnabled)
         assertTrue(shown("profile.eep").isShown)
+        setManualMode(activity, root, true)
+        assertTrue(shown("Выбрать .eep").isEnabled)
+        assertTrue(shown("Записать в фонарь").isEnabled)
+        assertFalse(shown("Создать патч восстановления").isEnabled)
+        setManualMode(activity, root, false)
         root.findViewWithTag<View>("tab_flash").performClick()
         assertFalse(shown("Записать в фонарь").isEnabled)
         assertTrue(root.findViewWithTag<FlashPageMap>("flash_page_map").isShown)

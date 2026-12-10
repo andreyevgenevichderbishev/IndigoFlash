@@ -5,6 +5,26 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class FlashCalibrationTest {
+    @Test fun cameraStartsDuringOnlyTheFinalTwoStopBits() {
+        val timing = TransmissionSettings(50_000_000, 6_000_000, 0)
+        for (lastDataBitIsDark in listOf(false, true)) {
+            val request = LegacyProtocol.flashMessage(byteArrayOf(0, if (lastDataBitIsDark) 1 else 0))
+            val full = FlashCalibration.pulses(request, timing)
+            val early = FlashCalibration.pulses(request, timing, startCameraEarly = true)
+            val lead = FlashTiming.cameraLeadNanos(timing)
+            assertEquals(106_000_000L, lead)
+            assertEquals(lead, full.sumOf { it.durationNanos } - early.sumOf { it.durationNanos })
+            if (lastDataBitIsDark) {
+                // The checksum ends in a dark data bit merged with the final stop bits.
+                assertEquals(full.dropLast(1), early.dropLast(1))
+                assertEquals(full.last().copy(durationNanos = full.last().durationNanos - lead), early.last())
+            } else {
+                assertEquals(full.dropLast(1), early)
+                assertEquals(AbsoluteTransmitter.Pulse(false, lead), full.last())
+            }
+        }
+    }
+
     private val saved = TransmissionSettings(30_000_000, 4_000_000, 4_000_000_000)
     @Test fun calculatesBitDurationFromOneExposureAndPreservesTheOtherSettings() {
         assertEquals(saved.copy(duration = 23_000_000), FlashCalibration.tunedSettings(saved, 233_000_000))

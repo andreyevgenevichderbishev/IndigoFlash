@@ -31,8 +31,11 @@ internal object FlashCalibration {
         return (firstExposureDelay / 10_000_000.0).roundToLong().coerceAtLeast(1) * 1_000_000
     }
 
-    fun pulses(command: String, settings: TransmissionSettings): List<AbsoluteTransmitter.Pulse> {
-        val bits = AbsoluteTransmitter.prepareNanos(command, settings.offNanos, settings.onNanos)
+    fun pulses(
+        command: String, settings: TransmissionSettings, startCameraEarly: Boolean = false,
+    ): List<AbsoluteTransmitter.Pulse> {
+        val signal = if (startCameraEarly) command.removeSuffix(LegacyProtocol.stopBits) else command
+        val bits = AbsoluteTransmitter.prepareNanos(signal, settings.offNanos, settings.onNanos)
         return buildList {
             for (bit in bits) {
                 val previous = lastOrNull()

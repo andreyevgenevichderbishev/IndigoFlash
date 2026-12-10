@@ -21,25 +21,25 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
+import android.util.Range
+import android.util.Size
 import android.view.Surface
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
 internal class FlashCalibrationCamera(
     private val context: Context,
-    private val receiver: OpticalReceiver,
-    private val options: ReceiverSettings,
     private val sentAt: Long,
     private val bitNanos: Long,
     private val expected: GekkoBootReply?,
+    cameraLeadNanos: Long,
     private val callback: (Capture, Exception?) -> Unit
 ) {
-    val windowMillis = expected?.let { FlashTiming.receiveWindowMillis(it, bitNanos) } ?: 1500
+    val windowMillis = expected?.let { FlashTiming.receiveWindowMillis(it, bitNanos, cameraLeadNanos) } ?: 1500
     data class Capture(
         val exposureDelay: Long? = null,
         val toneMap: FlashCalibration.ToneMap? = null,
-        val frames: OpticalFrameBuffer? = null,
-        val cameraInfo: CameraCaptureInfo? = null,
+        val frames: OpticalFrameBuffer? = null
     )
     private data class Profile(val width: Int, val height: Int, val crop: Rect, val stride: Int, val luma: ShortArray)
     private data class Sensor(val exposure: Long?, val skew: Long?, val crop: Rect?, val rotation: Int?)
@@ -47,8 +47,7 @@ internal class FlashCalibrationCamera(
     private val worker = HandlerThread("GekkoFlashReply").apply { start() }
     private val handler = Handler(worker.looper)
     private val manager = context.getSystemService(CameraManager::class.java)
-    private val characteristics = receiver.characteristics
-    private val evRange = CameraEvRange.from(characteristics)
+    private lateinit var characteristics: CameraCharacteristics
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var reader: ImageReader? = null
@@ -59,17 +58,6 @@ internal class FlashCalibrationCamera(
     private var failure: Exception? = null
     private var exposureDelay: Long? = null
     private var firstFrame: Long? = null
-    private val size = options.size?.takeIf { it in receiver.sizes } ?: receiver.size
-    private var requestedExposure: Long? = null
-    private var requestedEvSteps: Int? = null
-    private var openedDelay: Long? = null
-    private var sessionDelay: Long? = null
-    private var firstResult: CameraReading? = null
-    private var lastTimestamp: Long = 0
-    private var frameCount = 0
-    private var imageCount = 0
-    private var matchedCount = 0
-    private var customFallback = false
     private lateinit var standardRequest: CaptureRequest
     private var toneMap: FlashCalibration.ToneMap? = null
     private val profiles = linkedMapOf<Long, Profile>()
@@ -84,11 +72,17 @@ internal class FlashCalibrationCamera(
     fun start() {
         handler.post {
             try {
+                val (id, selected) = selectCamera(manager)
+                characteristics = selected
+                if (expected == null && !hasComparableClock(selected)) {
+                    throw FlashStateFailure(R.string.flash_camera_clock)
+                }
+                val size = resolution()
                 reader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 4)
                 reader?.setOnImageAvailableListener(::onImage, handler)
                 opening = true
                 handler.postDelayed(receiveTimeout, 6_000L)
-                manager.openCamera(receiver.id, deviceCallback, handler)
+                manager.openCamera(id, deviceCallback, handler)
             } catch (error: Exception) {
                 opening = false
                 close(cameraError(error))
@@ -106,9 +100,19 @@ internal class FlashCalibrationCamera(
     private fun cameraError(error: Exception): Exception = if (error is LocalizedFailure) error else
         NoBootReply(error.localizedMessage ?: context.getString(R.string.flash_camera_unavailable))
 
+    private fun resolution(): Size {
+        val streams = checkNotNull(characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP))
+        return streams.getOutputSizes(ImageFormat.YUV_420_888)
+            .filter { it.width <= 1920 && it.height <= 1440 }
+            .sortedWith(compareBy<Size> { streams.getOutputMinFrameDuration(ImageFormat.YUV_420_888, it) > 34_000_000 }
+                .thenBy { kotlin.math.abs(3 * it.width - 4 * it.height) }
+                .thenBy { kotlin.math.abs(it.height - 1080) }
+                .thenBy { kotlin.math.abs(it.width - 1440) })
+            .firstOrNull() ?: error(context.getString(R.string.flash_camera_unavailable))
+    }
+
     private val deviceCallback = object : CameraDevice.StateCallback() {
         override fun onOpened(camera: CameraDevice) {
-            openedDelay = SystemClock.elapsedRealtimeNanos() - sentAt
             opening = false
             device = camera
             if (closing) {
@@ -147,32 +151,28 @@ internal class FlashCalibrationCamera(
                     ?.contains(CaptureRequest.SCALER_ROTATE_AND_CROP_NONE) == true) {
                 set(CaptureRequest.SCALER_ROTATE_AND_CROP, CaptureRequest.SCALER_ROTATE_AND_CROP_NONE)
             }
-            val exposures = characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-            val iso = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-            val targetExposure = options.exposure.nanos
-            if (targetExposure != null && receiver.supportsManualExposure && exposures != null && iso != null) {
-                val requested = exposures.clamp(targetExposure)
-                requestedExposure = requested
+            manualExposure(characteristics)?.let { (exposures, iso) ->
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-                set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(33_333_333L, requested))
-                set(CaptureRequest.SENSOR_EXPOSURE_TIME, requested)
+                set(CaptureRequest.SENSOR_FRAME_DURATION, 33_333_333L)
+                set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposures.clamp(500_000L))
                 set(CaptureRequest.SENSOR_SENSITIVITY, iso.clamp(400))
-            }
-            requestedEvSteps = evRange?.requestedSteps(options, requestedExposure != null)
-            requestedEvSteps?.let { steps ->
-                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, steps)
             }
         }
         standardRequest = builder.build()
-        val processing = options.processing.filter { it.supported(characteristics, requestedExposure != null) }
-        toneMap = if (CameraProcessing.LINEAR in processing) FlashCalibration.ToneMap.UNCONFIRMED
-            else FlashCalibration.ToneMap.UNAVAILABLE
-        val customRequest = try {
-            if (processing.isEmpty()) null else {
-                processing.forEach { it.apply(builder) }
-                builder.setTag(CUSTOM_REQUEST)
+        val linearRequest = try {
+            val keys = characteristics.availableCaptureRequestKeys.orEmpty()
+            val modes = characteristics.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)
+            val maxPoints = characteristics.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS) ?: 0
+            if (CaptureRequest.TONEMAP_MODE in keys && CaptureRequest.TONEMAP_CURVE in keys &&
+                modes?.contains(CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE) == true && maxPoints >= 2) {
+                val points = floatArrayOf(0f, 0f, 1f, 1f)
+                builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE)
+                builder.set(CaptureRequest.TONEMAP_CURVE, TonemapCurve(points, points, points))
+                builder.setTag(FlashCalibration.ToneMap.LINEAR)
                 builder.build()
+            } else {
+                toneMap = FlashCalibration.ToneMap.UNAVAILABLE
+                null
             }
         } catch (_: Exception) {
             toneMap = FlashCalibration.ToneMap.FALLBACK
@@ -185,10 +185,10 @@ internal class FlashCalibrationCamera(
                     return
                 }
                 session = value
-                sessionDelay = SystemClock.elapsedRealtimeNanos() - sentAt
-                if (customRequest != null) {
+                if (linearRequest != null) {
                     try {
-                        value.setRepeatingRequest(customRequest, captureCallback, handler)
+                        value.setRepeatingRequest(linearRequest, captureCallback, handler)
+                        toneMap = FlashCalibration.ToneMap.UNCONFIRMED
                         return
                     } catch (_: Exception) {
                         toneMap = FlashCalibration.ToneMap.FALLBACK
@@ -228,13 +228,10 @@ internal class FlashCalibrationCamera(
         override fun onCaptureFailed(
             session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure
         ) {
-            if (closing || firstFrame != null || request.tag != CUSTOM_REQUEST ||
-                customFallback || failure.wasImageCaptured()) return
-            customFallback = true
+            if (closing || firstFrame != null || request.tag != FlashCalibration.ToneMap.LINEAR ||
+                toneMap == FlashCalibration.ToneMap.FALLBACK || failure.wasImageCaptured()) return
             toneMap = FlashCalibration.ToneMap.FALLBACK
             exposureDelay = null
-            firstResult = null
-            frameCount = 0
             profiles.clear()
             results.clear()
             startStandardCapture(session)
@@ -244,8 +241,8 @@ internal class FlashCalibrationCamera(
             session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult
         ) {
             if (closing) return
-            if (request.tag == CUSTOM_REQUEST) {
-                if (customFallback) return
+            if (request.tag == FlashCalibration.ToneMap.LINEAR) {
+                if (toneMap == FlashCalibration.ToneMap.FALLBACK) return
                 if (toneMap == FlashCalibration.ToneMap.UNCONFIRMED && isLinearToneMap(result)) {
                     toneMap = FlashCalibration.ToneMap.LINEAR
                 }
@@ -255,15 +252,12 @@ internal class FlashCalibrationCamera(
                 if (expected != null) missingMetadata()
                 return
             }
-            if (firstResult == null) firstResult = CameraReading.from(timestamp, result)
-            lastTimestamp = timestamp
-            frameCount++
             val metadata = Sensor(
                 result.get(CaptureResult.SENSOR_EXPOSURE_TIME), result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW),
                 result.get(CaptureResult.SCALER_CROP_REGION),
                 if (Build.VERSION.SDK_INT >= 31) result.get(CaptureResult.SCALER_ROTATE_AND_CROP) else null
             )
-            if (exposureDelay == null && receiver.hasComparableClock) {
+            if (exposureDelay == null && hasComparableClock(characteristics)) {
                 exposureDelay = (timestamp - sentAt).takeIf { it > 0 }
             }
             if (expected == null) {
@@ -294,7 +288,6 @@ internal class FlashCalibrationCamera(
         if (closing) return
         try {
             source.acquireNextImage()?.use { image ->
-                imageCount++
                 if (firstFrame == null) {
                     val delay = SystemClock.elapsedRealtimeNanos() - sentAt
                     firstFrame = delay
@@ -353,7 +346,7 @@ internal class FlashCalibrationCamera(
         val first = timestamp + (origin * sensorStep).roundToLong()
         if (!frames.add(first + exposure / 2, line * sensorStep * profile.stride, profile.luma)) {
             close(OpticalFrameBuffer.CaptureLimitExceeded())
-        } else matchedCount++
+        }
     }
 
     private fun missingMetadata() {
@@ -383,24 +376,49 @@ internal class FlashCalibrationCamera(
             expected != null && !usableFrame -> FlashStateFailure(R.string.flash_camera_sensor_metadata)
             else -> null
         }
-        val measuredFps = firstResult?.let {
-            val span = lastTimestamp - it.timestamp
-            if (frameCount > 1 && span > 0) (frameCount - 1) * 1e9 / span else null
-        }
-        val evStep = evRange?.evPerStep?.takeIf { requestedEvSteps != null }
-        val info = CameraCaptureInfo(receiver.id, size, options.processing, requestedExposure, firstResult,
-            measuredFps, imageCount, matchedCount, openedDelay, sessionDelay, firstFrame,
-            requestedEv = requestedEvSteps?.let { evStep?.times(it) },
-            reportedEv = evStep?.let { step -> firstResult?.exposureCompensationSteps?.times(step) })
-        if (cancelled || expected == null) {
+        if (cancelled || error != null || expected == null) {
             frames.clear()
-            callback(Capture(exposureDelay, toneMap, cameraInfo = info), error)
+            callback(Capture(exposureDelay, toneMap), error)
             return
         }
-        callback(Capture(exposureDelay, toneMap, frames, info), error)
+        callback(Capture(exposureDelay, toneMap, frames), null)
     }
 
-    private companion object {
-        const val CUSTOM_REQUEST = "custom"
+    companion object {
+        fun supportsManualReception(manager: CameraManager): Boolean = runCatching {
+            manualExposure(selectCamera(manager).second) != null
+        }.getOrDefault(false)
+
+        private fun manualExposure(camera: CameraCharacteristics): Pair<Range<Long>, Range<Int>>? {
+            if (camera.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                    ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) != true) return null
+            val exposures = camera.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE) ?: return null
+            val iso = camera.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) ?: return null
+            return exposures to iso
+        }
+
+        private fun selectCamera(manager: CameraManager): Pair<String, CameraCharacteristics> {
+            val backCameras = manager.cameraIdList.map { it to manager.getCameraCharacteristics(it) }.filter { (_, camera) ->
+                camera.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK &&
+                    camera.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                        ?.getOutputSizes(ImageFormat.YUV_420_888)?.isNotEmpty() == true
+            }
+            if (backCameras.isEmpty()) throw FlashStateFailure(R.string.flash_camera_unavailable)
+            return backCameras.filter { (_, camera) ->
+                camera.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) != null
+            }.maxByOrNull { (_, camera) ->
+                val available = camera.availableCaptureResultKeys.orEmpty()
+                val reportsRows = CaptureResult.SENSOR_EXPOSURE_TIME in available &&
+                    CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW in available
+                // A camera may deliver optional fields even if it omits them from its advertised keys.
+                (if (camera.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true) 2 else 0) +
+                    (if (reportsRows) 4 else 0) +
+                    (if (hasComparableClock(camera)) 1 else 0)
+            } ?: throw FlashStateFailure(R.string.flash_camera_sensor_metadata)
+        }
+
+        private fun hasComparableClock(camera: CameraCharacteristics): Boolean =
+            camera.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+                CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
     }
 }

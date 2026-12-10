@@ -1,7 +1,6 @@
 package com.example.indigoflash
 
 import android.content.Context
-import android.hardware.camera2.CameraManager
 import android.os.SystemClock
 import android.util.AtomicFile
 import java.io.DataInputStream
@@ -16,60 +15,48 @@ internal data class OpticalReply(
     val bitNanos: Long,
     val capture: FlashCalibration.Attempt,
     val error: String?,
-    val details: OpticalCaptureDetails? = null,
 ) {
-    val valid get() = error == null && capture.decode?.conflict != true && expected.accepts(capture.bytes)
-    val failedRead get() = expected.command.isRead && (!valid || capture.bytes.size != expected.count + 4)
+    enum class Status { ACCEPTED, UNEXPECTED, UNREADABLE }
+
+    val status: Status get() = when {
+        error != null || capture.decode?.conflict == true -> Status.UNREADABLE
+        expected.accepts(capture.bytes) -> Status.ACCEPTED
+        capture.decode?.unexpected != null || expected.hasExpectedFormat(capture.bytes) -> Status.UNEXPECTED
+        else -> Status.UNREADABLE
+    }
+
+    val valid get() = status == Status.ACCEPTED
 }
 
 internal class CameraBootExchange(
     context: Context,
     private val settings: TransmissionSettings,
-    private val receiverId: String?,
     private val onCommand: (GekkoBootReply) -> Unit = {},
     private val onReply: (OpticalReply) -> Unit = {},
 ) : BootExchange {
     private val application = context.applicationContext.indigoLocalized()
-    private val torch = TorchHardware(application)
-    private val cameraPreferences = ReceiverPreferences(application)
-    private val receiver by lazy {
-        val manager = application.getSystemService(CameraManager::class.java)
-            ?: throw FlashStateFailure(R.string.flash_camera_unavailable)
-        OpticalReceiver.select(manager, receiverId)
-    }
-    private var first = true
-    private val receiverSettings by lazy { cameraPreferences.load(receiver.id) }
+    private val transmitter = OpticalBootTransmitter(application, settings)
 
     fun measureExposureDelays(): List<Long?> {
-        val camera = receiver
-        if (!camera.hasComparableClock) throw FlashStateFailure(R.string.flash_camera_clock)
         val flash = listOf(AbsoluteTransmitter.Pulse(true, settings.onNanos))
         return List(FlashCalibration.sampleCount) {
-            send(flash)
-            capture(null, camera).firstExposureDelay
+            transmitter.send(flash)
+            capture(null).firstExposureDelay
         }
     }
 
     override fun exchange(request: String, reply: GekkoBootReply): List<Int> {
-        val camera = receiver
         onCommand(reply)
-        send(FlashCalibration.pulses(request, settings))
-        return capture(reply, camera).bytes
+        transmitter.send(request, startCameraEarly = true)
+        return capture(reply).bytes
     }
 
-    private fun send(pulses: List<AbsoluteTransmitter.Pulse>) {
-        require(settings.duration in FlashCalibration.supportedDuration) { "Flash timing must be 1–200 ms" }
-        val wait = if (first) settings.preparation else FlashTiming.betweenPacketsNanos
-        first = false
-        torch.transmit(pulses, System.nanoTime() + wait)
-    }
-
-    private fun capture(reply: GekkoBootReply?, receiver: OpticalReceiver): FlashCalibration.Attempt {
+    private fun capture(reply: GekkoBootReply?): FlashCalibration.Attempt {
         val done = CountDownLatch(1)
         var capture = FlashCalibrationCamera.Capture()
         var failure: Exception? = null
-        val camera = FlashCalibrationCamera(application, receiver, receiverSettings, SystemClock.elapsedRealtimeNanos(),
-            settings.duration, reply) { data, error ->
+        val camera = FlashCalibrationCamera(application, SystemClock.elapsedRealtimeNanos(), settings.duration, reply,
+            FlashTiming.cameraLeadNanos(settings)) { data, error ->
             capture = data
             failure = error
             done.countDown()
@@ -88,20 +75,33 @@ internal class CameraBootExchange(
         } finally {
             if (done.count != 0L) camera.cancel()
         }
-        val reading = try {
-            if (reply != null) capture.frames?.read(settings.duration, reply, failure == null) else null
+        val decode = try {
+            if (reply != null && failure == null) capture.frames?.decode(settings.duration, reply) else null
         } catch (error: OpticalFrameBuffer.CaptureLimitExceeded) {
             failure = error
             null
         }
-        val decode = reading?.outcome
-        val details = capture.cameraInfo?.let { OpticalCaptureDetails(it, reading?.samples) }
         val answer = FlashCalibration.Attempt(decode?.answer?.bytes.orEmpty(), capture.exposureDelay, decode, capture.toneMap)
         val error = failure
         if (reply != null) onReply(OpticalReply(reply, settings.duration, answer,
-            error?.let { if (it is LocalizedFailure) application.getString(it.messageId, *it.messageArgs) else it.message }, details))
+            error?.let { if (it is LocalizedFailure) application.getString(it.messageId, *it.messageArgs) else it.message }))
         if (error != null) throw error
         return answer
+    }
+}
+
+internal class OpticalBootTransmitter(context: Context, private val settings: TransmissionSettings) {
+    private val torch = TorchHardware(context)
+    private var first = true
+
+    fun send(request: String, startCameraEarly: Boolean = false) =
+        send(FlashCalibration.pulses(request, settings, startCameraEarly))
+
+    fun send(pulses: List<AbsoluteTransmitter.Pulse>) {
+        require(settings.duration in FlashCalibration.supportedDuration) { "Flash timing must be 1–200 ms" }
+        val wait = if (first) settings.preparation else FlashTiming.betweenPacketsNanos
+        first = false
+        torch.transmit(pulses, System.nanoTime() + wait)
     }
 }
 
