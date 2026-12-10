@@ -11,7 +11,8 @@ internal object RollingShutterReplyDecoder {
         val contrast: Double,
         val transitions: Int,
         val headerAmbiguous: Boolean = false,
-        val tailAmbiguous: Boolean = false
+        val tailAmbiguous: Boolean = false,
+        val unexpected: List<Int>? = null,
     ) {
         val conflict: Boolean get() = headerAmbiguous || tailAmbiguous ||
             (header != null && tail != null && header.bytes != tail.bytes)
@@ -43,7 +44,12 @@ internal object RollingShutterReplyDecoder {
             (corrected.header ?: baseline.header).takeUnless { headerAmbiguous },
             (corrected.tail ?: baseline.tail).takeUnless { tailAmbiguous },
             rawContrast, if (corrected.answer != null) corrected.transitions else baseline.transitions,
-            headerAmbiguous, tailAmbiguous
+            headerAmbiguous, tailAmbiguous,
+            when {
+                corrected.unexpected == null -> baseline.unexpected
+                baseline.unexpected == null || corrected.unexpected == baseline.unexpected -> corrected.unexpected
+                else -> null
+            }
         )
     }
 
@@ -60,6 +66,7 @@ internal object RollingShutterReplyDecoder {
 
         val headerMatches = linkedMapOf<List<Int>, OpticalSignal.Analysis>()
         val tailMatches = linkedMapOf<List<Int>, OpticalSignal.Analysis>()
+        val unexpected = mutableSetOf<List<Int>>()
         var transitions = 0
         for (fraction in listOf(.50, .35, .15)) {
             if (Thread.interrupted()) throw InterruptedException()
@@ -87,7 +94,11 @@ internal object RollingShutterReplyDecoder {
                         for (length in reply.lengths) {
                             val packet = signal.readTail(secondStart, period, replyId, length) ?: continue
                             val bytes = packet.bytes
-                            if (!reply.accepts(bytes)) continue
+                            if (!reply.hasExpectedFormat(bytes)) continue
+                            if (!reply.accepts(bytes)) {
+                                if (unexpected.size < 2) unexpected += bytes
+                                continue
+                            }
                             matches.getOrPut(bytes) {
                                 OpticalSignal.Analysis(
                                     bitNanos = period.toDouble(),
@@ -111,11 +122,14 @@ internal object RollingShutterReplyDecoder {
         // Preserve the existing edge-based header decoder for uneven illumination.
         if (headerMatches.isEmpty()) {
             val baseline = OpticalSignal.analyze(samples, bitNanos, replyId)
-            if (baseline.checksumValid && reply.accepts(baseline.bytes)) headerMatches[baseline.bytes] = baseline
+            if (baseline.checksumValid && reply.hasExpectedFormat(baseline.bytes)) {
+                if (reply.accepts(baseline.bytes)) headerMatches[baseline.bytes] = baseline
+                else if (unexpected.size < 2) unexpected += baseline.bytes
+            }
         }
         return Outcome(
             headerMatches.values.singleOrNull(), tailMatches.values.singleOrNull(), contrast, transitions,
-            headerMatches.size > 1, tailMatches.size > 1
+            headerMatches.size > 1, tailMatches.size > 1, unexpected.singleOrNull()
         )
     }
 

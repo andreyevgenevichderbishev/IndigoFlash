@@ -6,12 +6,15 @@ internal object FlashTiming {
     private val openCommands = listOf(GekkoBootReply(GekkoBootCommand.FLASH_UNLOCK),
         GekkoBootReply(GekkoBootCommand.BOOT_INFO), GekkoBootReply(GekkoBootCommand.MCU_INFO))
 
-    fun receiveWindowMillis(reply: GekkoBootReply, bitNanos: Long): Long =
-        maxOf(1000, 750 + (reply.lengths.max() * 11L + 8) * bitNanos / 1_000_000)
+    fun cameraLeadNanos(timing: TransmissionSettings): Long = timing.offNanos * LegacyProtocol.stopBits.length
+
+    fun receiveWindowMillis(reply: GekkoBootReply, bitNanos: Long, cameraLeadNanos: Long): Long =
+        maxOf(1000, 750 + (reply.lengths.max() * 11L + 8) * bitNanos / 1_000_000) +
+            (cameraLeadNanos + 999_999) / 1_000_000
 
     private fun exchangeNanos(reply: GekkoBootReply, request: String, timing: TransmissionSettings): Long =
-        betweenPacketsNanos + FlashCalibration.pulses(request, timing).sumOf { it.durationNanos } +
-            receiveWindowMillis(reply, timing.duration) * 1_000_000
+        betweenPacketsNanos + FlashCalibration.pulses(request, timing, startCameraEarly = true).sumOf { it.durationNanos } +
+            receiveWindowMillis(reply, timing.duration, cameraLeadNanos(timing)) * 1_000_000
 
     private fun openingMillis(commands: List<GekkoBootReply>, timing: TransmissionSettings, password: String): Long =
         (commands.sumOf { exchangeNanos(it, it.request(password = password), timing) } +
@@ -43,7 +46,34 @@ internal object FlashTiming {
         openingMillis(listOf(GekkoBootReply(GekkoBootCommand.EEPROM_UNLOCK)) + openCommands.drop(1), timing, password) +
             packets.sumOf { eepromPacketMillis(it, timing, write) }
 
-    fun previewMillis(spans: List<FlashBlock>, timing: TransmissionSettings, password: String): Long {
+    fun previewPatchMillis(
+        pages: List<VkpChange>, eeprom: List<VkpChange>, timing: TransmissionSettings,
+        password: (MemoryArea) -> String,
+    ): Long {
+        val firstArea = if (pages.isEmpty()) MemoryArea.EEPROM else MemoryArea.FLASH
+        val commands = listOf(GekkoBootReply(firstArea.unlock)) + openCommands.drop(1)
+        var millis = openingMillis(commands, timing, password(firstArea))
+        val geometry = FlashGeometry.indigo17
+        if (pages.isNotEmpty()) {
+            millis += vkpReadPlan(pages, geometry).sumOf { estimateReadMillis(it, timing) }
+            millis += previewFlashTransferMillis(pages.map { it.packet(rollback = false) }, timing)
+        }
+        if (eeprom.isNotEmpty()) {
+            if (pages.isNotEmpty()) {
+                val unlock = GekkoBootReply(MemoryArea.EEPROM.unlock)
+                millis += (exchangeNanos(unlock, unlock.request(password = password(MemoryArea.EEPROM)), timing) +
+                    999_999) / 1_000_000
+            }
+            millis += vkpReadPlan(eeprom, geometry).sumOf { estimateReadMillis(it, timing) }
+            millis += eeprom.sumOf { eepromPacketMillis(it.packet(rollback = false), timing, write = true) }
+        }
+        return millis
+    }
+
+    fun previewMillis(spans: List<FlashBlock>, timing: TransmissionSettings, password: String): Long =
+        openingMillis(openCommands, timing, password) + previewFlashTransferMillis(spans, timing)
+
+    private fun previewFlashTransferMillis(spans: List<FlashBlock>, timing: TransmissionSettings): Long {
         val geometry = FlashGeometry.indigo17
         val size = geometry.pageSize
         val header = geometry.headerAddress
@@ -51,7 +81,6 @@ internal object FlashTiming {
         val first = spans.firstOrNull { it.address < size }
         val second = spans.firstOrNull { it.address / size == 1 }
         val initial = buildList {
-            addAll(openCommands)
             add(GekkoBootReply(GekkoBootCommand.FLASH_READ, boot, 8))
             add(GekkoBootReply(GekkoBootCommand.FLASH_READ, header, size))
             add(GekkoBootReply(GekkoBootCommand.FLASH_READ, count = 2))
@@ -62,7 +91,7 @@ internal object FlashTiming {
                 if (second?.data?.size != size) add(GekkoBootReply(GekkoBootCommand.FLASH_READ, size, size))
             }
         }
-        val openingMillis = openingMillis(initial, timing, password)
+        val readMillis = initial.sumOf { estimateReadMillis(it, timing) }
         val protected = FlashWritePacket(header, ByteArray(size), true)
         val auxiliary = if (first != null) {
             listOf(FlashWritePacket(size, ByteArray(size), true), FlashWritePacket(0, ByteArray(size), true),
@@ -70,6 +99,6 @@ internal object FlashTiming {
         } else emptyList()
         val bulk = packFlashSpans(spans.filter { first == null || it.address >= size * 2 }, geometry)
             .map { FlashWritePacket(it.address, it.data, false) }
-        return openingMillis + (listOf(protected, protected) + auxiliary + bulk).sumOf { estimateMillis(it, timing) }
+        return readMillis + (listOf(protected, protected) + auxiliary + bulk).sumOf { estimateMillis(it, timing) }
     }
 }

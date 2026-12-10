@@ -80,7 +80,11 @@ internal class FlashReplyFormatter(private val context: Context) {
     private fun state(enabled: Boolean) = s(if (enabled) R.string.info_yes else R.string.info_no)
 
     fun format(report: OpticalReply): String {
-        if (!report.valid) return s(R.string.frame_no_reply)
+        when (report.status) {
+            OpticalReply.Status.UNREADABLE -> return s(R.string.frame_no_reply)
+            OpticalReply.Status.UNEXPECTED -> return s(R.string.frame_wrong_reply)
+            OpticalReply.Status.ACCEPTED -> Unit
+        }
         val expected = report.expected
         val bytes = report.capture.bytes
         return when (expected.command) {

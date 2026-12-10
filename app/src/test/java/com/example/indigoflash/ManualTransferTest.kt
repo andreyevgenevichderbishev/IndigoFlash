@@ -19,16 +19,11 @@ class ManualTransferTest {
 
     @Test fun unlocksFirstThenRepeatsOrAdvancesOnUserDecision() {
         val sent = mutableListOf<GekkoBootReply>()
-        val optical = object : BootExchange {
-            override fun exchange(request: String, reply: GekkoBootReply): List<Int> {
-                sent += reply
-                return emptyList()
-            }
-        }
         val answers = ArrayDeque(listOf(true, false, true, true))
         val steps = mutableListOf<ManualTransfer.Step>()
         val pages = listOf(FlashBlock(0x300, ByteArray(2)), FlashBlock(0x340, ByteArray(64)))
-        ManualTransfer(optical, MemoryArea.FLASH, "key", onStep = { steps += it }) { answers.removeFirst() }
+        ManualTransfer(MemoryArea.FLASH, "key", transmit = { reply, _ -> sent += reply },
+            onStep = { steps += it }) { answers.removeFirst() }
             .run(pages)
         assertEquals(listOf(GekkoBootCommand.FLASH_UNLOCK, GekkoBootCommand.FLASH_WRITE, GekkoBootCommand.FLASH_WRITE,
             GekkoBootCommand.FLASH_WRITE), sent.map { it.command })
@@ -39,9 +34,10 @@ class ManualTransferTest {
     }
 
     @Test fun torchFailureStopsTransfer() {
-        val optical = BootExchange { _, _ -> throw TorchHardware.Unavailable() }
         assertThrows(TorchHardware.Unavailable::class.java) {
-            ManualTransfer(optical, MemoryArea.EEPROM, "key") { true }.run(emptyList())
+            ManualTransfer(MemoryArea.EEPROM, "key", transmit = { _, _ -> throw TorchHardware.Unavailable() }) {
+                true
+            }.run(emptyList())
         }
     }
 }

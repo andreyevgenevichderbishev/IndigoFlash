@@ -105,11 +105,11 @@ internal class VerifiedFlash(
         return captured
     }
 
-    fun run(source: FlashSource?) {
+    fun run(source: FlashSource?, connectedGeometry: FlashGeometry? = null) {
         val pending = journal.load()
         if (source == null && pending == null) throw InvalidFlashData(R.string.flash_no_resume)
         progress(Step.Identify)
-        val geometry = link.connect()
+        val geometry = connectedGeometry ?: link.connect()
         val bootPrefix = read(geometry.bootAddress, 8)
         if (bootPrefix.all { it == 0xff.toByte() }) throw InvalidFlashData(R.string.flash_missing_loader)
         val header = read(geometry.headerAddress, geometry.pageSize)
@@ -227,19 +227,19 @@ internal class VerifiedFlash(
     }
 
     private fun read(address: Int, count: Int) = link.readReliable(address, count)
+}
 
-    private fun rjmp(from: Int, to: Int): Int {
-        val displacement = (to - from) / 2 - 1
-        require(displacement in -2048..2047)
-        return 0xc000 or (displacement and 0xfff)
-    }
+internal fun rjmp(from: Int, to: Int): Int {
+    val displacement = (to - from) / 2 - 1
+    require(displacement in -2048..2047)
+    return 0xc000 or (displacement and 0xfff)
+}
 
-    private fun ByteArray.word(offset: Int = 0) = (this[offset].toInt() and 255) or ((this[offset + 1].toInt() and 255) shl 8)
+internal fun ByteArray.word(offset: Int = 0) = (this[offset].toInt() and 255) or ((this[offset + 1].toInt() and 255) shl 8)
 
-    private fun ByteArray.setWord(offset: Int, value: Int) {
-        this[offset] = value.toByte()
-        this[offset + 1] = (value ushr 8).toByte()
-    }
+internal fun ByteArray.setWord(offset: Int, value: Int) {
+    this[offset] = value.toByte()
+    this[offset + 1] = (value ushr 8).toByte()
 }
 
 internal fun GekkoFlashLink.readReliable(address: Int, count: Int): ByteArray {

@@ -32,9 +32,10 @@ internal class FlashCalibrationCamera(
     private val sentAt: Long,
     private val bitNanos: Long,
     private val expected: GekkoBootReply?,
+    cameraLeadNanos: Long,
     private val callback: (Capture, Exception?) -> Unit
 ) {
-    val windowMillis = expected?.let { FlashTiming.receiveWindowMillis(it, bitNanos) } ?: 1500
+    val windowMillis = expected?.let { FlashTiming.receiveWindowMillis(it, bitNanos, cameraLeadNanos) } ?: 1500
     data class Capture(
         val exposureDelay: Long? = null,
         val toneMap: FlashCalibration.ToneMap? = null,

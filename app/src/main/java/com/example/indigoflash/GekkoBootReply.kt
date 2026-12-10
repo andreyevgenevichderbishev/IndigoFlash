@@ -32,8 +32,11 @@ internal data class GekkoBootReply(val command: GekkoBootCommand, val address: I
         }
     }
 
+    fun hasExpectedFormat(bytes: List<Int>): Boolean =
+        bytes.size in lengths && bytes.first() == command.replyId && (bytes.sum() and 255) == 0
+
     fun accepts(bytes: List<Int>): Boolean {
-        if (bytes.size !in lengths || bytes.first() != command.replyId || (bytes.sum() and 255) != 0) return false
+        if (!hasExpectedFormat(bytes)) return false
         return when (command) {
             GekkoBootCommand.FLASH_UNLOCK, GekkoBootCommand.EEPROM_UNLOCK -> bytes[1] == 0x55 || bytes[1] == 0
             GekkoBootCommand.FLASH_WRITE, GekkoBootCommand.EEPROM_WRITE -> bytes[1] == count || bytes[1] == 0
