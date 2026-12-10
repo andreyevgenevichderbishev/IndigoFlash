@@ -9,7 +9,7 @@ Android-приложение для оптической записи Flash и E
 | [Indigo Flash Lite 3.0 (v40)](https://github.com/andreyevgenevichderbishev/IndigoFlash/releases/tag/v3.0-40) | Запись Flash и EEPROM, применение и откат `.vkp`, резервные копии, ручное подтверждение записи | Ветка `main` |
 | [Indigo Flash Ext 2.10.1 (v28)](https://github.com/andreyevgenevichderbishev/IndigoFlash/releases/tag/v2.10.1-28) | Запись Flash и EEPROM, расширенные настройки камеры и подробный отчёт об оптической связи | [Ветка `ext`](https://github.com/andreyevgenevichderbishev/IndigoFlash/tree/ext) |
 
-Обе версии используют один идентификатор приложения Android и устанавливаются по отдельности. APK Lite без подписи нужно подписать перед установкой. В релизе Ext доступен подписанный APK.
+Обе версии используют один идентификатор приложения Android и устанавливаются по отдельности. В обоих релизах доступны подписанные APK. Файл Lite с суффиксом `-unsigned.apk` предназначен для самостоятельной подписи.
 
 ## Патч Trunite 1.0
 
